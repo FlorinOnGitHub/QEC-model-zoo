@@ -1,0 +1,7 @@
+name: MLP
+description: Simple multi-layer perceptron (MLP), PyTorch implementation.
+model_family: Neural-network-based
+license_note:  The MLP architecture is a general neural network architecture and is not itself subject to a software license. The implementation and model checkpoints may be licensed separately.
+model_checkpoint_license: Model checkpoints are licensed under the Apache License, Version 2.0, subject to the Commons Clause License Condition v1.0 (see the LICENSE file in this repository).
+citation: 'Bishop, C. M. (2006). Pattern recognition and machine learning. Springer.'
+parameter_configuration_file: experiments/configs/model/full-decoder/mlp.yaml
