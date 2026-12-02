@@ -91,6 +91,21 @@ class CroissantDataLoader(BaseDataLoader):
         available_raw = set(pq.read_schema(raw_path).names)
         df_raw = pd.read_parquet(raw_path, columns=[c for c in raw_columns if c and c in available_raw])
 
+        if custom_features == "default":
+            from data.custom_features import DEFAULT_CUSTOM_FEATURES
+
+            custom_features = DEFAULT_CUSTOM_FEATURES.get(self.dataset_name)
+        feature_sets = [custom_features] if isinstance(custom_features, str) else list(custom_features or [])
+        if "aligned_detectors" in feature_sets:
+            # Sequence models read the raw rows: align their first and last rows too.
+            from data.custom_features import align_raw_rows, dataset_boundary_slots
+
+            slots = dataset_boundary_slots(pd.concat([df_shots_train[["num_rounds", "stim_file"]],
+                                                      df_shots_test[["num_rounds", "stim_file"]]]))
+            align_raw_rows(df_raw, slots, self.shot_column, self.croissant_metadata["rawRoundColumn"],
+                           list(self.croissant_metadata["rawFeatures"]))
+            print("Aligned the first and last raw rows of every shot to the middle-row detector order.")
+
         # Take subset of dataframe while retaining order
         df_shots_train = self._df_subset(df_shots_train)
         df_shots_test = self._df_subset(df_shots_test)
@@ -124,10 +139,6 @@ class CroissantDataLoader(BaseDataLoader):
         self.raw_test_df = get_raw_df_from_shot_ids(df_raw, test_shot_ids)
         del df_raw
 
-        if custom_features == "default":
-            from data.custom_features import DEFAULT_CUSTOM_FEATURES
-
-            custom_features = DEFAULT_CUSTOM_FEATURES.get(self.dataset_name)
         if custom_features not in (None, "none"):
             self.add_custom_features(custom_features)
         else:

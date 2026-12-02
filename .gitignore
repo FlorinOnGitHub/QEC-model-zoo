@@ -250,3 +250,6 @@ output/
 experiments/predictions
 
 experiments/logs
+
+# Local design notes and sketches (not committed)
+notes/

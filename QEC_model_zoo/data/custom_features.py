@@ -131,6 +131,31 @@ def align_detectors(shots: np.ndarray, slots: np.ndarray) -> np.ndarray:
     return aligned
 
 
+def align_raw_rows(raw: pd.DataFrame, slots: np.ndarray, shot_column: str, round_column: str,
+                   detector_columns: List[str]) -> None:
+    """``align_detectors`` for a round-level dataframe (raw.parquet layout), in place.
+
+    Moves the first and last row of every shot into the middle-row column order, so a sequence
+    model sees the same stabilizer in the same column in every row. Columns of the other basis
+    in those rows become -1.
+    """
+    rounds = raw[round_column].to_numpy()
+    by_shot = raw.groupby(shot_column, sort=False)[round_column]
+    boundary = (rounds == by_shot.transform("min").to_numpy()) | (rounds == by_shot.transform("max").to_numpy())
+    rows = np.flatnonzero(boundary)
+    n_boundary = len(slots)
+    values = np.stack([raw[c].to_numpy()[rows] for c in detector_columns[:n_boundary]], 1)
+    rest = np.stack([raw[c].to_numpy()[rows] for c in detector_columns[n_boundary:]], 1)
+    if (rest != -1).any():
+        raise ValueError("Boundary row has values beyond the memory-basis detectors.")
+    aligned = np.full((len(rows), len(detector_columns)), -1, dtype=values.dtype)
+    aligned[:, slots] = values
+    for j, column in enumerate(detector_columns):
+        data = raw[column].to_numpy().copy()
+        data[rows] = aligned[:, j]
+        raw[column] = data
+
+
 # --------------------------------------------------------------------------- features
 def neighbours(distance: int) -> List[List[int]]:
     row, col = (np.array(COORDS[distance][a]) for a in ("row", "col"))

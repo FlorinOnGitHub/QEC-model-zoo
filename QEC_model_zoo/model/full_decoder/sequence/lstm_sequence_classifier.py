@@ -1,3 +1,4 @@
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Tuple
@@ -366,6 +367,7 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
         self.best_val_loss_ = None
 
         for epoch in range(epochs):
+            epoch_start = time.perf_counter()
             train_loss = self._train_epoch(
                 train_loader, optimizer, criterion, gradient_clip
             )
@@ -374,6 +376,7 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
             if val_loader is not None:
                 val_loss = self._evaluate_loss(val_loader, criterion)
                 self.history["val_loss"].append(val_loss)
+                self.history.setdefault("val_accuracy", []).append(self.last_eval_accuracy_)
 
             if verbose_level >= 1:
                 message = (
@@ -381,8 +384,11 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
                     f"- train_loss: {train_loss:.6f}"
                 )
                 if val_loss is not None:
-                    message += f" - val_loss: {val_loss:.6f}"
-                print(message)
+                    message += f" - val_loss: {val_loss:.6f} - val_acc: {self.last_eval_accuracy_:.4f}"
+                    if val_loss < best_val_loss - min_delta:
+                        message += " - BEST"
+                message += f" - {time.perf_counter() - epoch_start:.0f}s"
+                print(message, flush=True)
 
             improved = (
                 val_loss is not None
@@ -575,7 +581,8 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
         scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
         iterator = loader
-        if verbose_level >= 2:
+        # Per-batch progress bar only in a terminal: in a log file it floods the epoch lines.
+        if verbose_level >= 2 and sys.stderr.isatty():
             iterator = tqdm(
                 loader,
                 desc="Training",
@@ -632,6 +639,7 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
 
         # Defer the CUDA-to-CPU read until the epoch's validation is done.
         total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+        n_correct = torch.zeros((), device=self.device, dtype=torch.float32)
         n_samples = 0
 
         for batch in loader:
@@ -653,8 +661,11 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
 
             batch_size = len(y)
             total_loss.add_(loss.detach().float() * batch_size)
+            n_correct.add_(((logits.detach().reshape(-1) > 0) == (y.reshape(-1) > 0.5)).sum())
             n_samples += batch_size
 
+        # Accuracy at the 0.5 threshold, read by fit() for the epoch log line.
+        self.last_eval_accuracy_ = n_correct.item() / n_samples
         return total_loss.item() / n_samples
 
     @torch.inference_mode()
