@@ -20,6 +20,10 @@ python QEC_model_zoo/main.py --experiment "QEC_model_zoo/benchmark/surface code/
 | `googled5_2x256_valloss_l2` | `mlp_2x256.yaml` (2x256, batch 64, lr 5e-4, val-loss stopping, L2 1e-5) | 0.5839 | 0.0832 |
 | `googled3_bs256_lr1e-3_valloss_l2_aligned` | as `googled3_bs256_lr1e-3_valloss_l2`, features recomputed after aligning detectors (`custom_features: aligned_detectors`) | 0.6932 | 0.0393 |
 | `googled5_2x256_valloss_l2_aligned` | as `googled5_2x256_valloss_l2`, aligned features | 0.6027 | 0.0706 |
+| `googled3_bs256_lr1e-3_valloss_l2_aligned_parity` | aligned features + `parity` group (`custom_features: [aligned_detectors, flip_parity]`) | not run yet | – |
+| `googled5_2x256_valloss_l2_aligned_parity` | aligned features + `parity` group | not run yet | – |
+| `googled3_bs256_lr1e-3_valloss_l2_aligned_parity_neighbour` | aligned features + `parity` + `neighbour` groups (`custom_features: [aligned_detectors, flip_parity, neighbour_cofire]`) | 0.7169 | 0.0341 |
+| `googled5_2x256_valloss_l2_aligned_parity_neighbour` | aligned features + `parity` + `neighbour` groups | 0.6296 | 0.0583 |
 | `googled3_valloss_l2` | `mlp.yaml` (3x512, batch 64, val-loss stopping, L2 1e-5) | stopped by hand at epoch 89, no checkpoint | – |
 
 Notes:
@@ -38,3 +42,16 @@ Notes:
   their middle-row columns (from the Stim circuit's detector coordinates) and recomputes the same 106 / 298 features.
   The aligned features are cached on first use in `datasets/google_surface_code/d{3,5}/aligned_features.parquet`;
   build them ahead with `python QEC_model_zoo/data/custom_features.py datasets/croissant/02_google_surface_d3.json`.
+- **Aligned features are the default** for Google Surface d3/d5 (`DEFAULT_CUSTOM_FEATURES` in
+  `QEC_model_zoo/data/custom_features.py`): an experiment config without a `custom_features` key gets them. Set
+  `custom_features: none` for the published features. All configs that existed before the change are pinned to `none`,
+  because their checkpoints and the paper results were produced with the published features.
+- The `_aligned_parity` runs add the feature group `parity`: for each memory-basis stabilizer, the parity of its detection
+  events over the whole shot (`det_{k}_flip_parity`, 4 in d3, 12 in d5). This telescopes to the syndrome of the net error
+  on the data qubits, with measurement errors cancelled. Used alone in a lookup table (majority label per pattern and round
+  count) it reaches 35.8% test error in d3 and 40.4% in d5, so the runs measure what it adds on top of the other features.
+- The `neighbour` group (`neighbour_cofire`) holds, per pair of neighbouring memory-basis stabilizers, the rate of
+  co-firing in the same round and one round apart in either direction, plus per stabilizer the rate of repeats in
+  consecutive rounds and the rate and parity of isolated events (no partner within one round). Neighbours come from the
+  stabilizer coordinates alone (same type, 2 apart along an axis, or diagonal for the one-round lags), which reproduces
+  the pairs of the circuit's detector error model; no noise model or decoder output is used.

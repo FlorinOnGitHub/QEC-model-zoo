@@ -42,6 +42,13 @@ PER_DETECTOR = ["rolling_mean", "rolling_std", "burst_length", "episodes", "firs
 
 CACHE_NAME = "aligned_features.parquet"
 
+# Feature set CroissantDataLoader uses when an experiment does not set `custom_features`
+# (keyed by the Croissant dataset name). Set `custom_features: none` for the published features.
+DEFAULT_CUSTOM_FEATURES = {
+    "Google Surface d3": "aligned_detectors",
+    "Google Surface d5": "aligned_detectors",
+}
+
 
 # --------------------------------------------------------------------------- detector layout
 def _repo_path(path: str) -> Path:
@@ -78,6 +85,31 @@ def dataset_boundary_slots(shot_df: pd.DataFrame) -> np.ndarray:
     if len(slots) != 1:
         raise ValueError(f"Experiments in this dataset use different detector layouts: {slots}")
     return np.array(slots.pop())
+
+
+@lru_cache(maxsize=None)
+def stabilizer_coords(circuit_path: str) -> tuple:
+    """(x, y) of each middle-row column, relative to the patch corner. Only the layout is used:
+    no noise model or error model, so the same features can be built for any code with known
+    stabilizer positions."""
+    import stim
+
+    coords = stim.Circuit.from_file(str(_repo_path(circuit_path))).get_detector_coordinates()
+    layers: Dict[float, List[tuple]] = {}
+    for det in sorted(coords):
+        layers.setdefault(coords[det][2], []).append(tuple(coords[det][:2]))
+    middle = np.array(layers[sorted(layers)[1]])
+    return tuple(map(tuple, middle - middle.min(0)))
+
+
+def dataset_layout(shot_df: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Memory-basis columns and stabilizer coordinates shared by every experiment in a dataset."""
+    long_runs = shot_df.loc[shot_df["num_rounds"] > 2, "stim_file"].unique()
+    layouts = {(boundary_slots(path), stabilizer_coords(path)) for path in long_runs}
+    if len(layouts) != 1:
+        raise ValueError("Experiments in this dataset use different detector layouts.")
+    slots, coords = layouts.pop()
+    return {"slots": np.array(slots), "coords": np.array(coords)}
 
 
 # --------------------------------------------------------------------------- alignment
@@ -179,6 +211,117 @@ def shot_features(A: np.ndarray, distance: int) -> Dict[str, np.ndarray]:
     return f
 
 
+def flip_parity_features(A: np.ndarray, slots: np.ndarray) -> Dict[str, np.ndarray]:
+    """Parity of each memory-basis stabilizer's detection events over the whole shot.
+
+    A detection event is the change of a stabilizer between consecutive measurements, the first
+    row comparing with the prepared state and the last with the final data-qubit readout. Their
+    parity over the shot therefore telescopes to (initial value) XOR (final value): the syndrome of
+    the net error left on the data qubits, with measurement errors cancelled. Only the memory-basis
+    stabilizers (those present in the boundary rows) have both ends, so only they get a bit.
+    Requires aligned detectors: on the raw column order a column mixes two stabilizers.
+
+    :param A: Aligned int8 array (n_shots, n_rows, n_detectors).
+    :param slots: Middle-row columns of the memory-basis stabilizers (``boundary_slots``).
+    :return: ``det_{k}_flip_parity`` (0 = even, 1 = odd) for each memory-basis column k.
+    """
+    cols = np.sort(np.asarray(slots))
+    parity = ((A[:, :, cols] == 1).sum(1) % 2).astype(np.float64)
+    return {f"det_{k}_flip_parity": parity[:, j] for j, k in enumerate(cols)}
+
+
+def neighbour_pairs(layout: Dict[str, np.ndarray]) -> Dict[str, List[tuple]]:
+    """Neighbouring memory-basis stabilizers, from geometry alone.
+
+    A data qubit is shared by two same-type stabilizers 2 apart along an axis ("axis"): an error on
+    it flips both in the same round, or in consecutive rounds when it happens mid-cycle. Diagonal
+    neighbours ("diag", 2 apart on both axes) are only hit together across consecutive rounds (hook
+    errors of the CZ sequence). For the Google surface code this reproduces the circuit's detector
+    error model exactly: its same-round pairs are the axis pairs, and its next-round pairs are a
+    subset of axis + diag.
+    """
+    mem = np.sort(layout["slots"])
+    P = layout["coords"]
+    def kind(a, b):
+        d = sorted(np.abs(P[a] - P[b]).tolist())
+        return "axis" if d == [0, 2] else "diag" if d == [2, 2] else None
+    pairs = {"axis": [], "diag": []}
+    for i, a in enumerate(mem):
+        for b in mem[i + 1:]:
+            k = kind(a, b)
+            if k:
+                pairs[k].append((int(a), int(b)))
+    return pairs
+
+
+def neighbour_features(A: np.ndarray, layout: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """Space-time co-firing of neighbouring memory-basis stabilizers.
+
+    One error usually lights up two detectors: two neighbours in the same or consecutive rounds (a
+    data-qubit error), or one stabilizer in two consecutive rounds (a measurement error). Per shot:
+
+    * ``nb_{a}_{b}_lag{0,+1,-1}``: rate of rows where a fires and b fires in the same row (lag0),
+      the next row (lag+1: a at t, b at t+1) or the previous row (lag-1). Axis pairs get all three
+      lags, diagonal pairs only +-1.
+    * ``det_{k}_repeat``: rate of consecutive rows in which stabilizer k fires twice.
+    * ``det_{k}_isolated_rate`` / ``det_{k}_isolated_parity``: events of k with no partner (no
+      neighbour within +-1 row, no own event in the previous or next row). At the patch edge these
+      point to an error against the boundary, which is where the logical observable is flipped.
+
+    :param A: Aligned int8 array (n_shots, n_rows, n_detectors).
+    :param layout: ``dataset_layout`` output.
+    """
+    S, n, _ = A.shape
+    one = A == 1
+    pairs = neighbour_pairs(layout)
+    mem = np.sort(layout["slots"])
+    f: Dict[str, np.ndarray] = {}
+    
+    def shift(x, lag):  # x[:, t + lag], False outside the shot
+        out = np.zeros_like(x)
+        if lag > 0:
+            out[:, :-lag] = x[:, lag:]
+        elif lag < 0:
+            out[:, -lag:] = x[:, :lag]
+        else:
+            out = x
+        return out
+
+    partner = {int(k): shift(one[:, :, k], 1) | shift(one[:, :, k], -1) for k in mem}
+    for kind, lags in (("axis", (0, 1, -1)), ("diag", (1, -1))):
+        for a, b in pairs[kind]:
+            for lag in lags:
+                co = one[:, :, a] & shift(one[:, :, b], lag)
+                rows = n - abs(lag)
+                f[f"nb_{a}_{b}_lag{lag:+d}" if lag else f"nb_{a}_{b}_lag0"] = co.sum(1) / rows
+            near_b = one[:, :, b] | shift(one[:, :, b], 1) | shift(one[:, :, b], -1)
+            near_a = one[:, :, a] | shift(one[:, :, a], 1) | shift(one[:, :, a], -1)
+            if kind == "diag":  # no same-row edge between diagonal neighbours
+                near_b = shift(one[:, :, b], 1) | shift(one[:, :, b], -1)
+                near_a = shift(one[:, :, a], 1) | shift(one[:, :, a], -1)
+            partner[a] |= near_b
+            partner[b] |= near_a
+    for k in mem:
+        k = int(k)
+        f[f"det_{k}_repeat"] = (one[:, :-1, k] & one[:, 1:, k]).sum(1) / (n - 1)
+        isolated = (one[:, :, k] & ~partner[k]).sum(1)
+        f[f"det_{k}_isolated_rate"] = isolated / n
+        f[f"det_{k}_isolated_parity"] = (isolated % 2).astype(np.float64)
+    return f
+
+
+# Custom feature sets. group=None: replaces the published columns of the same name;
+# otherwise: new columns, added to the loader as a new feature group of that name.
+FEATURE_SETS = {
+    "aligned_detectors": {"cache": CACHE_NAME, "group": None,
+                          "compute": lambda A, distance, layout: shot_features(A, distance)},
+    "flip_parity": {"cache": "flip_parity_features.parquet", "group": "parity",
+                    "compute": lambda A, distance, layout: flip_parity_features(A, layout["slots"])},
+    "neighbour_cofire": {"cache": "neighbour_cofire_features.parquet", "group": "neighbour",
+                         "compute": lambda A, distance, layout: neighbour_features(A, layout)},
+}
+
+
 # --------------------------------------------------------------------------- dataset level
 def _dataset_files(croissant_path: Path) -> Dict[str, Path]:
     meta = json.loads(Path(croissant_path).read_text())
@@ -190,18 +333,21 @@ def _dataset_files(croissant_path: Path) -> Dict[str, Path]:
     return files
 
 
-def compute_dataset_features(croissant_path: Path, aligned: bool = True) -> pd.DataFrame:
+def compute_dataset_features(croissant_path: Path, aligned: bool = True,
+                             feature_set: str = "aligned_detectors") -> pd.DataFrame:
     """Features for every shot (train and test) of a Google surface code dataset.
 
     :param croissant_path: Croissant metadata of the dataset.
-    :param aligned: Align detectors first (True) or reproduce the published features (False).
+    :param aligned: Align detectors first (True) or use the raw column order (False; with
+                    feature_set="aligned_detectors" this reproduces the published features).
+    :param feature_set: Key of FEATURE_SETS.
     :return: DataFrame indexed by shot_id with one column per feature.
     """
     files = _dataset_files(croissant_path)
     info = ["shot_id", "num_rounds", "distance", "stim_file"]
     shots = pd.concat([pd.read_parquet(files[s], columns=info) for s in ("train", "test")], ignore_index=True)
     distance = int(shots["distance"].iloc[0])
-    slots = dataset_boundary_slots(shots)
+    layout = dataset_layout(shots)
 
     # Column-wise numpy loading keeps memory low (d3 raw has ~36M rows).
     raw_cols = [c for c in pq.read_schema(files["raw"]).names if c.startswith("det_")]
@@ -223,31 +369,35 @@ def compute_dataset_features(croissant_path: Path, aligned: bool = True) -> pd.D
         sel = lengths == n
         A = det[starts[sel][:, None] + np.arange(n)]
         if aligned:
-            A = align_detectors(A, slots)
-        feats = {k: v.astype(np.float32) for k, v in shot_features(A, distance).items()}
+            A = align_detectors(A, layout["slots"])
+        computed = FEATURE_SETS[feature_set]["compute"](A, distance, layout)
+        feats = {k: v.astype(np.float32) for k, v in computed.items()}
         parts.append(pd.DataFrame(feats, index=pd.Index(shot_ids[sel], name="shot_id")))
         del A, feats
     return pd.concat(parts).sort_index()
 
 
-def load_or_build(croissant_path: Path, rebuild: bool = False) -> pd.DataFrame:
-    """Aligned features, cached next to the dataset's parquet files."""
-    cache = _dataset_files(croissant_path)["raw"].parent / CACHE_NAME
+def load_or_build(croissant_path: Path, feature_set: str = "aligned_detectors", rebuild: bool = False) -> pd.DataFrame:
+    """A custom feature set (always on aligned detectors), cached next to the dataset's parquet files."""
+    if feature_set not in FEATURE_SETS:
+        raise ValueError(f"Unknown custom feature set {feature_set!r}; known: {list(FEATURE_SETS)}")
+    cache = _dataset_files(croissant_path)["raw"].parent / FEATURE_SETS[feature_set]["cache"]
     if cache.exists() and not rebuild:
         return pd.read_parquet(cache)
-    features = compute_dataset_features(croissant_path, aligned=True)
+    features = compute_dataset_features(croissant_path, aligned=True, feature_set=feature_set)
     features.to_parquet(cache)
-    print(f"Saved aligned features to {cache}")
+    print(f"Saved custom features '{feature_set}' to {cache}")
     return features
 
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Build (or check) aligned detector features.")
+    parser = argparse.ArgumentParser(description="Build (or check) custom feature sets.")
     parser.add_argument("croissant", type=Path)
     parser.add_argument("--check", action="store_true",
                         help="Recompute the published features without alignment and compare them to train/test.parquet.")
+    parser.add_argument("--set", default="aligned_detectors", choices=list(FEATURE_SETS), dest="feature_set")
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args()
 
@@ -263,4 +413,4 @@ if __name__ == "__main__":
         print(f"{len(cols)}/{ours.shape[1]} columns compared on {len(ours):,} shots; max abs error {err.max():.2e}")
         print("worst columns:", err.sort_values(ascending=False).head(3).to_dict())
     else:
-        load_or_build(args.croissant, rebuild=args.rebuild)
+        load_or_build(args.croissant, args.feature_set, rebuild=args.rebuild)

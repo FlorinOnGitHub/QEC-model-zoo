@@ -1,0 +1,10 @@
+experiment_name: inference_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2_aligned_parity_neighbour
+dataset_id: datasets/croissant/02_google_surface_d3.json
+decoder_type: full-decoder
+random_seed: 42
+custom_features: [aligned_detectors, flip_parity, neighbour_cofire]  # aligned features + parity + neighbour groups, see QEC_model_zoo/data/custom_features.py
+experiment_type: inference
+repetitions: 30
+decoder_configs:
+- param_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2_aligned_parity_neighbour/mlp/params.yaml
+  checkpoint_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2_aligned_parity_neighbour/mlp/checkpoint_best.pt

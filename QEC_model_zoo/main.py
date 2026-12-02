@@ -64,9 +64,11 @@ def main() -> None:
 
     # 3. Get dataset loader (also pre-processes data)
     if decoder_type == 'full-decoder':
-        dataloader = CroissantDataLoader(croissant_datapath, seed=random_seed, data_fraction=data_frac, max_shots=max_shots)
-        if experiment_config.get('custom_features'):
-            dataloader.add_custom_features(experiment_config['custom_features'])
+        # custom_features: omitted -> dataset default (aligned detectors for Google Surface d3/d5),
+        # 'none' -> published features, or the name of a set in data/custom_features.py.
+        custom_features = experiment_config.get('custom_features', 'default')
+        dataloader = CroissantDataLoader(croissant_datapath, seed=random_seed, data_fraction=data_frac,
+                                         max_shots=max_shots, custom_features=custom_features)
 
     # 4. Get experiment type
     if experiment_type == 'train' and decoder_type == 'full-decoder': # Training full decoder

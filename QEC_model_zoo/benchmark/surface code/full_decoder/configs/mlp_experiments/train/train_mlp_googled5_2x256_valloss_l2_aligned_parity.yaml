@@ -1,0 +1,10 @@
+experiment_name: train_full_decoders_neural_models_googled5_2x256_valloss_l2_aligned_parity
+dataset_id: datasets/croissant/03_google_surface_d5.json
+experiment_type: train
+decoder_type: full-decoder
+random_seed: 42
+custom_features: [aligned_detectors, flip_parity]  # aligned features + parity group, see QEC_model_zoo/data/custom_features.py
+decoder_configs:
+- params_path: experiments/configs/model/full-decoder/mlp_2x256.yaml
+  params_save_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled5_2x256_valloss_l2_aligned_parity/mlp/params.yaml
+  checkpoint_save_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled5_2x256_valloss_l2_aligned_parity/mlp/checkpoint_best.pt

@@ -1,4 +1,5 @@
 import json
+import warnings
 from copy import copy, deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -42,6 +43,7 @@ class CroissantDataLoader(BaseDataLoader):
         seed: int = 42,
         data_fraction: float = 1.0,
         max_shots: int | None = None,
+        custom_features: str | List[str] | None = "default",
     ):
         """
         Initialize a croissant data loader.
@@ -49,6 +51,11 @@ class CroissantDataLoader(BaseDataLoader):
         :param croissant_path: Path to the croissant dataset metadata.
         :param seed: Random seed.
         :param data_fraction: Fraction of data to load.
+        :param custom_features: Custom feature set replacing the published features
+            (see data/custom_features.py). "default" uses the dataset's default
+            (aligned detectors for Google Surface d3/d5, none otherwise), a set name or a list
+            of set names (e.g. ["aligned_detectors", "flip_parity"]); None or
+            "none" keeps the published features.
         :param max_shots: (optional) Maximum number of shots to load in train/test/validation data.
         """
         # Load relevant croissant metadata
@@ -116,6 +123,16 @@ class CroissantDataLoader(BaseDataLoader):
         self.raw_val_df = get_raw_df_from_shot_ids(df_raw, val_shot_ids)
         self.raw_test_df = get_raw_df_from_shot_ids(df_raw, test_shot_ids)
         del df_raw
+
+        if custom_features == "default":
+            from data.custom_features import DEFAULT_CUSTOM_FEATURES
+
+            custom_features = DEFAULT_CUSTOM_FEATURES.get(self.dataset_name)
+        if custom_features not in (None, "none"):
+            self.add_custom_features(custom_features)
+        else:
+            print("Using the published features.")
+        self.custom_features = None if custom_features in (None, "none") else custom_features
 
     def get_feature_columns(
         self,
@@ -774,30 +791,48 @@ class CroissantDataLoader(BaseDataLoader):
 
         return {}
 
-    def add_custom_features(self, name: str) -> None:
+    def add_custom_features(self, names: str | List[str]) -> None:
         """
-        Replace feature columns of the train, validation and test splits with custom
-        features (see data/custom_features.py). Labels, shot order and splits are kept.
+        Apply custom feature sets (see FEATURE_SETS in data/custom_features.py) to the
+        train, validation and test splits. Labels, shot order and splits are kept.
 
-        :param name: Custom feature set. 'aligned_detectors': the published features,
-                     recomputed after aligning boundary-row detectors with the middle rows.
+        :param names: One feature set or a list of them, applied in order.
+            'aligned_detectors': replaces the published features with the same features
+                recomputed after aligning boundary-row detectors with the middle rows.
+            'flip_parity': adds the feature group 'parity', one bit per memory-basis
+                stabilizer (parity of its detection events over the shot).
         """
-        if name != "aligned_detectors":
-            raise ValueError(f"Unknown custom feature set: {name}")
+        from data.custom_features import FEATURE_SETS, load_or_build
 
-        from data.custom_features import load_or_build
-
-        features = load_or_build(self.croissant_path)
-        for attr in ("_train_df", "_val_df", "_test_df"):
-            df = getattr(self, attr)
-            replaced = [c for c in features.columns if c in df.columns]
-            missing = ~df[self.shot_column].isin(features.index)
-            if missing.any():
-                raise ValueError(f"{attr}: {missing.sum()} shots have no custom features.")
-            rows = features.index.get_indexer(df[self.shot_column])
-            for column in replaced:  # column by column: no second copy of the whole split
-                df[column] = features[column].to_numpy()[rows]
-        print(f"Custom features '{name}': replaced {len(replaced)} feature columns.")
+        for name in [names] if isinstance(names, str) else list(names):
+            if name not in FEATURE_SETS:
+                raise ValueError(f"Unknown custom feature set {name!r}; known: {list(FEATURE_SETS)}")
+            group = FEATURE_SETS[name]["group"]
+            features = load_or_build(self.croissant_path, name)
+            for attr in ("_train_df", "_val_df", "_test_df"):
+                df = getattr(self, attr)
+                missing = ~df[self.shot_column].isin(features.index)
+                if missing.any():
+                    raise ValueError(f"{attr}: {missing.sum()} shots have no custom features '{name}'.")
+                columns = [c for c in features.columns if c in df.columns] if group is None else list(features.columns)
+                rows = features.index.get_indexer(df[self.shot_column])
+                if group is None:
+                    for column in columns:  # column by column: no second copy of the whole split
+                        df[column] = features[column].to_numpy()[rows]
+                else:
+                    # New columns in one block; pandas warns about fragmentation per inserted column.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", pd.errors.PerformanceWarning)
+                        df[columns] = features[columns].to_numpy()[rows]
+            if group is None:
+                print(f"Custom features '{name}': replaced {len(columns)} feature columns.")
+            else:
+                # Register the new group so df_to_features_and_labels selects it by default.
+                self.croissant_metadata["featureGroupsMapping"][group] = list(features.columns)
+                measured = self.croissant_metadata.get("variableMeasured")
+                if measured is not None and group not in measured:
+                    measured.append(group)
+                print(f"Custom features '{name}': added feature group '{group}' ({len(columns)} columns).")
 
     def get_stim_file_mapping(self) -> Path:
         """
