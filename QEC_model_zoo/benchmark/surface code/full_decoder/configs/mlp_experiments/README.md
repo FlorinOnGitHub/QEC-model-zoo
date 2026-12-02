@@ -18,6 +18,8 @@ python QEC_model_zoo/main.py --experiment "QEC_model_zoo/benchmark/surface code/
 | `minibatch`, d3 / d5 | `mlp.yaml`, batch 64, balanced-accuracy stopping, no L2 (see below) | 0.6799 / 0.5819 | 0.0425 / 0.0848 |
 | `googled3_bs256_lr1e-3_valloss_l2` | `mlp_bs256.yaml` (3x512, batch 256, lr 1e-3, val-loss stopping, L2 1e-5) | 0.6871 | 0.0407 |
 | `googled5_2x256_valloss_l2` | `mlp_2x256.yaml` (2x256, batch 64, lr 5e-4, val-loss stopping, L2 1e-5) | 0.5839 | 0.0832 |
+| `googled3_bs256_lr1e-3_valloss_l2_aligned` | as `googled3_bs256_lr1e-3_valloss_l2`, features recomputed after aligning detectors (`custom_features: aligned_detectors`) | 0.6932 | 0.0393 |
+| `googled5_2x256_valloss_l2_aligned` | as `googled5_2x256_valloss_l2`, aligned features | 0.6027 | 0.0706 |
 | `googled3_valloss_l2` | `mlp.yaml` (3x512, batch 64, val-loss stopping, L2 1e-5) | stopped by hand at epoch 89, no checkpoint | – |
 
 Notes:
@@ -30,3 +32,9 @@ Notes:
   plausible seed-to-seed variation.
 - Pareto panels with these accuracies (paper timings kept) are made by `QEC_model_zoo/analysis/pareto_with_updated_mlp.py`;
   training curves by `QEC_model_zoo/analysis/QEC_mlp_minibatch_training_curves.ipynb`.
+- The `_aligned` runs test whether the published per-detector features are hurt by the detector order in `raw.parquet`:
+  the first and last rows only hold the memory-basis detectors, packed into the first columns, so `det_k` names a
+  different stabilizer there than in the middle rows. `QEC_model_zoo/data/custom_features.py` moves those values to
+  their middle-row columns (from the Stim circuit's detector coordinates) and recomputes the same 106 / 298 features.
+  The aligned features are cached on first use in `datasets/google_surface_code/d{3,5}/aligned_features.parquet`;
+  build them ahead with `python QEC_model_zoo/data/custom_features.py datasets/croissant/02_google_surface_d3.json`.

@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from data.real.base_data_loader import BaseDataLoader
 
@@ -54,6 +55,7 @@ class CroissantDataLoader(BaseDataLoader):
         with open(croissant_path, "r") as f:
             self.croissant_metadata = json.load(f)
 
+        self.croissant_path = Path(croissant_path)
         self.seed = seed
         self.shot_column = self.croissant_metadata["shotColumn"]
         self.num_rounds_column = self.croissant_metadata["nRoundsColumn"]
@@ -72,7 +74,15 @@ class CroissantDataLoader(BaseDataLoader):
         print("Loading test data from {}".format(test_path))
         df_shots_test = pd.read_parquet(test_path)
         print("Loading raw data from {}".format(raw_path))
-        df_raw = pd.read_parquet(raw_path)
+        # Only read the raw columns the loader uses: per-row string columns (code, basis, ...)
+        # alone take several GB for the Google surface code datasets.
+        raw_columns = list(dict.fromkeys(
+            [self.shot_column, self.croissant_metadata.get("rawRoundColumn")]
+            + list(self.croissant_metadata.get("rawFeatures", []))
+            + self.get_shot_feature_columns()
+        ))
+        available_raw = set(pq.read_schema(raw_path).names)
+        df_raw = pd.read_parquet(raw_path, columns=[c for c in raw_columns if c and c in available_raw])
 
         # Take subset of dataframe while retaining order
         df_shots_train = self._df_subset(df_shots_train)
@@ -105,6 +115,7 @@ class CroissantDataLoader(BaseDataLoader):
         self.raw_train_df = get_raw_df_from_shot_ids(df_raw, train_shot_ids)
         self.raw_val_df = get_raw_df_from_shot_ids(df_raw, val_shot_ids)
         self.raw_test_df = get_raw_df_from_shot_ids(df_raw, test_shot_ids)
+        del df_raw
 
     def get_feature_columns(
         self,
@@ -762,6 +773,31 @@ class CroissantDataLoader(BaseDataLoader):
                 }
 
         return {}
+
+    def add_custom_features(self, name: str) -> None:
+        """
+        Replace feature columns of the train, validation and test splits with custom
+        features (see data/custom_features.py). Labels, shot order and splits are kept.
+
+        :param name: Custom feature set. 'aligned_detectors': the published features,
+                     recomputed after aligning boundary-row detectors with the middle rows.
+        """
+        if name != "aligned_detectors":
+            raise ValueError(f"Unknown custom feature set: {name}")
+
+        from data.custom_features import load_or_build
+
+        features = load_or_build(self.croissant_path)
+        for attr in ("_train_df", "_val_df", "_test_df"):
+            df = getattr(self, attr)
+            replaced = [c for c in features.columns if c in df.columns]
+            missing = ~df[self.shot_column].isin(features.index)
+            if missing.any():
+                raise ValueError(f"{attr}: {missing.sum()} shots have no custom features.")
+            rows = features.index.get_indexer(df[self.shot_column])
+            for column in replaced:  # column by column: no second copy of the whole split
+                df[column] = features[column].to_numpy()[rows]
+        print(f"Custom features '{name}': replaced {len(replaced)} feature columns.")
 
     def get_stim_file_mapping(self) -> Path:
         """
