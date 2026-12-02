@@ -385,34 +385,36 @@ class CroissantDataLoader(BaseDataLoader):
                 f"Raw features missing from dataframe: {missing_features}"
             )
 
-        raw_df = raw_df.sort_values(
-            [self.shot_column, self.croissant_metadata["rawRoundColumn"]]
-        )
+        # One sort and one split instead of a per-shot groupby: the groupby loop took
+        # ~10 min and several GB on the 1.9M-shot d3 training split. Only the needed
+        # columns are copied, and each sequence is a view into one float32 array.
+        round_column = self.croissant_metadata["rawRoundColumn"]
+        raw_df = raw_df[
+            [self.shot_column, round_column, *raw_features]
+        ].sort_values([self.shot_column, round_column])
 
-        grouped = {
-            shot_id: group[raw_features].to_numpy(dtype=np.float32)
-            for shot_id, group in raw_df.groupby(
-                self.shot_column,
-                sort=False,
-            )
-        }
+        shots = raw_df[self.shot_column].to_numpy()
+        values = raw_df[raw_features].to_numpy(dtype=np.float32)
+        del raw_df
 
-        try:
-            sequences = [
-                grouped[shot_id]
-                for shot_id in shot_ids
-            ]
-        except KeyError as e:
-            raise ValueError(
-                f"No raw data found for shot_id={e.args[0]}"
-            ) from e
+        starts = np.flatnonzero(shots[1:] != shots[:-1]) + 1
+        sequences = np.split(values, starts)
+        shot_index = pd.Index(shots[np.r_[0, starts]] if len(shots) else shots)
+
+        positions = shot_index.get_indexer(shot_ids)
+        if (positions < 0).any():
+            missing = shot_ids[int(np.flatnonzero(positions < 0)[0])]
+            raise ValueError(f"No raw data found for shot_id={missing}")
 
         X = np.empty(
-            len(sequences),
+            len(positions),
             dtype=object,
         )
 
-        X[:] = sequences
+        # Item by item: a slice assignment would try to broadcast if all shots had
+        # the same number of rows.
+        for i, position in enumerate(positions):
+            X[i] = sequences[position]
         return X
 
     def raw_df_to_features_and_labels(
