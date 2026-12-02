@@ -247,5 +247,6 @@ output/
 .env
 *.pt
 
+experiments/predictions
 
 experiments/logs

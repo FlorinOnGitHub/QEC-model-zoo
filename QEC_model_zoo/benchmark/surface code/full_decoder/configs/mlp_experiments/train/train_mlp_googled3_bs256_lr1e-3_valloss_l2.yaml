@@ -1,0 +1,9 @@
+experiment_name: train_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2
+dataset_id: datasets/croissant/02_google_surface_d3.json
+decoder_type: full-decoder
+random_seed: 42
+experiment_type: train
+decoder_configs:
+- params_path: experiments/configs/model/full-decoder/mlp_bs256.yaml
+  params_save_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2/mlp/params.yaml
+  checkpoint_save_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled3_bs256_lr1e-3_valloss_l2/mlp/checkpoint_best.pt

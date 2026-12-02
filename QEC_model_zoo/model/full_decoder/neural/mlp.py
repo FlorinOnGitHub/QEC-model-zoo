@@ -120,8 +120,18 @@ class MLP(nn.Module, BaseClassifier):
             self.params.get("lr", 1e-3),
         )
         weight_decay = self.params.get("weight_decay", 1e-5)
+        # None (or a value >= the number of training samples) means full-batch training.
+        batch_size = self.params.get("batch_size", None)
+        n_train = len(X_train)
+        batch_size = n_train if batch_size is None else max(1, min(int(batch_size), n_train))
+        eval_batch_size = int(self.params.get("eval_batch_size", 65536))
         epochs = int(self.params.get("epochs", 50))
         patience = int(self.params.get("patience", 10))
+        # Minimum improvement (in units of the early-stopping metric) that resets the patience
+        # counter. The best weights are still kept on any improvement; 0 means any improvement counts.
+        min_delta = float(self.params.get("min_delta", 0.0))
+        if not np.isfinite(min_delta) or min_delta < 0:
+            raise ValueError(f"min_delta must be a finite non-negative number, got {min_delta}")
         max_grad_norm = self.params.get("max_grad_norm", None)
 
         optimizer_type = self.params.get(
@@ -148,9 +158,24 @@ class MLP(nn.Module, BaseClassifier):
                 f"Unknown optimizer type: {optimizer_type} for MLP"
             )
 
+        # Explicit L2 penalty lambda * sum(W^2) on weight matrices (biases excluded), added to the
+        # training loss. Separate from `weight_decay`, which AdamW applies as decoupled decay.
+        l2_lambda = float(self.params.get("l2_lambda", 0.0))
+        if l2_lambda < 0:
+            raise ValueError(f"l2_lambda must be non-negative, got {l2_lambda}")
+        l2_weights = [p for name, p in self.named_parameters() if name.endswith("weight")]
+
+        # Metric for early stopping, checkpoint selection and the LR scheduler.
+        # "loss" (default): validation cross-entropy, lower is better.
+        # "balanced_accuracy": the original behaviour, higher is better.
+        stop_metric = str(self.params.get("early_stopping_metric", "loss")).lower()
+        if stop_metric not in ("loss", "balanced_accuracy"):
+            raise ValueError(f"Unknown early_stopping_metric: {stop_metric} for MLP")
+        stop_on_loss = stop_metric == "loss"
+
         scheduler = ReduceLROnPlateau(
             optimizer,
-            mode="max",
+            mode="min" if stop_on_loss else "max",
             factor=0.5,
             patience=5,
         )
@@ -169,9 +194,16 @@ class MLP(nn.Module, BaseClassifier):
                 f"Unknown loss function: {criterion_type} for MLP"
             )
 
-        best_val = -float("inf")
+        best_val = float("inf") if stop_on_loss else -float("inf")
+        best_epoch = None
         best_state = None
+        # Reference for patience: last value that beat the previous reference by more than min_delta.
+        patience_reference = best_val
         counter = 0
+
+        # Seeded so the mini-batch order is reproducible.
+        shuffle_generator = torch.Generator()
+        shuffle_generator.manual_seed(int(self.args.seed))
 
         if verbose:
             print("=" * 80)
@@ -181,12 +213,15 @@ class MLP(nn.Module, BaseClassifier):
             print(
                 f"Val samples:     {len(X_val) if has_val else 'None'}"
             )
+            print(f"Batch size:      {batch_size}")
             print(f"Epochs:          {epochs}")
-            print(f"Patience:        {patience}")
+            print(f"Patience:        {patience} (min_delta={min_delta:g})")
             print(f"Optimizer:       {optimizer_type}")
             print(f"Learning rate:   {lr:.3e}")
             print(f"Weight decay:    {weight_decay:.3e}")
             print(f"Loss:            {criterion_type}")
+            print(f"L2 lambda:       {l2_lambda:.3e}")
+            print(f"Early stopping:  {'val' if has_val else 'train'} {stop_metric}")
 
             if max_grad_norm is not None:
                 print(f"Max grad norm:   {max_grad_norm}")
@@ -199,69 +234,49 @@ class MLP(nn.Module, BaseClassifier):
             # ---------------------------------------------------------
             self.train()
 
-            optimizer.zero_grad(set_to_none=True)
+            permutation = torch.randperm(n_train, generator=shuffle_generator).to(device)
+            loss_sum = 0.0
+            grad_norm = None
 
-            logits = self(X_train)
-            train_loss = criterion(logits, y_train)
+            for start in range(0, n_train, batch_size):
+                batch_idx = permutation[start:start + batch_size]
 
-            train_loss.backward()
+                optimizer.zero_grad(set_to_none=True)
 
-            if max_grad_norm is not None:
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    self.parameters(),
-                    max_grad_norm,
-                )
-            else:
-                grad_norm = None
+                batch_loss = criterion(self(X_train[batch_idx]), y_train[batch_idx])
+                objective = batch_loss
+                if l2_lambda > 0:
+                    objective = objective + l2_lambda * sum(w.pow(2).sum() for w in l2_weights)
+                objective.backward()
 
-            optimizer.step()
+                if max_grad_norm is not None:
+                    batch_grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                        self.parameters(),
+                        max_grad_norm,
+                    ))
+                    grad_norm = batch_grad_norm if grad_norm is None else max(grad_norm, batch_grad_norm)
+
+                optimizer.step()
+
+                loss_sum += batch_loss.item() * len(batch_idx)
+
+            train_loss = loss_sum / n_train
 
             # ---------------------------------------------------------
             # Evaluation
             # ---------------------------------------------------------
-            self.eval()
-
-            with torch.no_grad():
-                if has_val:
-                    eval_logits = self(X_val)
-                    eval_loss = criterion(eval_logits, y_val)
-
-                    eval_preds = torch.argmax(
-                        eval_logits,
-                        dim=1,
-                    )
-
-                    eval_preds_np = eval_preds.cpu().numpy()
-
-                    val_score = balanced_accuracy_score(
-                        y_val.detach().cpu().numpy(),
-                        eval_preds_np,
-                    )
-                else:
-                    eval_logits = self(X_train)
-                    eval_loss = criterion(
-                        eval_logits,
-                        y_train,
-                    )
-
-                    eval_preds = torch.argmax(
-                        eval_logits,
-                        dim=1,
-                    )
-
-                    eval_preds_np = eval_preds.cpu().numpy()
-
-                    val_score = balanced_accuracy_score(
-                        y_train.detach().cpu().numpy(),
-                        eval_preds_np,
-                    )
+            if has_val:
+                eval_loss, val_score = self._evaluate(X_val, y_val, criterion, eval_batch_size)
+            else:
+                eval_loss, val_score = self._evaluate(X_train, y_train, criterion, eval_batch_size)
 
             current_lr = optimizer.param_groups[0]["lr"]
 
             # ---------------------------------------------------------
             # Learning-rate scheduler
             # ---------------------------------------------------------
-            scheduler.step(val_score)
+            monitored = eval_loss if stop_on_loss else val_score
+            scheduler.step(monitored)
 
             new_lr = optimizer.param_groups[0]["lr"]
             lr_changed = new_lr != current_lr
@@ -269,11 +284,23 @@ class MLP(nn.Module, BaseClassifier):
             # ---------------------------------------------------------
             # Best model / early stopping
             # ---------------------------------------------------------
-            improved = val_score > best_val
+            # Keep the best weights on any improvement ...
+            improved = monitored < best_val if stop_on_loss else monitored > best_val
 
             if improved:
-                best_val = val_score
+                best_val = monitored
+                best_epoch = epoch + 1
                 best_state = copy.deepcopy(self.state_dict())
+
+            # ... but only reset patience when the improvement exceeds min_delta.
+            significant = (
+                monitored < patience_reference - min_delta
+                if stop_on_loss
+                else monitored > patience_reference + min_delta
+            )
+
+            if significant:
+                patience_reference = monitored
                 counter = 0
             else:
                 counter += 1
@@ -286,15 +313,15 @@ class MLP(nn.Module, BaseClassifier):
 
                 message = (
                     f"Epoch {epoch + 1:03d}/{epochs:03d} | "
-                    f"train_loss={train_loss.item():.6f} | "
-                    f"{split_name}_loss={eval_loss.item():.6f} | "
+                    f"train_loss={train_loss:.6f} | "
+                    f"{split_name}_loss={eval_loss:.6f} | "
                     f"{split_name}_bal_acc={val_score:.4f} | "
                     f"lr={new_lr:.3e}"
                 )
 
                 if grad_norm is not None:
                     message += (
-                        f" | grad_norm={float(grad_norm):.4f}"
+                        f" | max_grad_norm={grad_norm:.4f}"
                     )
 
                 message += (
@@ -316,7 +343,7 @@ class MLP(nn.Module, BaseClassifier):
                 if verbose:
                     print(
                         f"\nEarly stopping at epoch {epoch + 1}. "
-                        f"Best balanced accuracy: {best_val:.4f}"
+                        f"Best {stop_metric}: {best_val:.4f} (epoch {best_epoch})"
                     )
                 break
 
@@ -331,8 +358,36 @@ class MLP(nn.Module, BaseClassifier):
         if verbose:
             print("=" * 80)
             print("Training complete")
-            print(f"Best balanced accuracy: {best_val:.4f}")
+            print(f"Best {stop_metric}: {best_val:.4f} (epoch {best_epoch})")
             print("=" * 80)
+
+    @torch.no_grad()
+    def _evaluate(
+            self,
+            X: Tensor,
+            y: Tensor,
+            criterion: nn.Module,
+            batch_size: int,
+    ) -> tuple[float, float]:
+        """
+        Evaluate in batches.
+
+        :return: Tuple of (mean loss, balanced accuracy).
+        """
+        self.eval()
+
+        loss_sum = 0.0
+        preds = []
+
+        for start in range(0, len(X), batch_size):
+            logits = self(X[start:start + batch_size])
+            loss_sum += criterion(logits, y[start:start + batch_size]).item() * len(logits)
+            preds.append(torch.argmax(logits, dim=1).cpu())
+
+        preds_np = torch.cat(preds).numpy()
+        score = balanced_accuracy_score(y.cpu().numpy(), preds_np)
+
+        return loss_sum / len(X), score
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         device = next(self.parameters()).device

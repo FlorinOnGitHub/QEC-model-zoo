@@ -34,6 +34,16 @@ hyperparameters:
         range:
         - 0.0001
         - 0.1
+    l2_lambda: # explicit L2 penalty lambda * sum(W^2) on weight matrices, added to the training loss
+        default: 0.00001
+        value_type: float
+        log_scale: true
+        range:
+        - 0.000001
+        - 0.001
+    early_stopping_metric: # 'loss' (validation cross-entropy) or 'balanced_accuracy' (original behaviour)
+        default: loss
+        value_type: ignore
     optimizer:
         default: AdamW
         value_type: ignore
