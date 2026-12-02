@@ -1,0 +1,10 @@
+experiment_name: inference_full_decoders_attention_models_googled3_aligned
+dataset_id: datasets/croissant/02_google_surface_d3.json
+experiment_type: inference
+decoder_type: full-decoder
+random_seed: 42
+custom_features: aligned_detectors
+repetitions: 1
+decoder_configs:
+- param_path: experiments/model_checkpoints/train_full_decoders_attention_models_googled3_aligned/spacetime_transformer/params.yaml
+  checkpoint_path: experiments/model_checkpoints/train_full_decoders_attention_models_googled3_aligned/spacetime_transformer/checkpoint_best.pt

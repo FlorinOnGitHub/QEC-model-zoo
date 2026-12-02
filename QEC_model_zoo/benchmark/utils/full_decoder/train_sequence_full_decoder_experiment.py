@@ -8,7 +8,7 @@ import yaml
 
 from benchmark.utils.full_decoder.base_experiment import BaseExperiment
 from data.real.base_data_loader import BaseDataLoader
-from model.full_decoder.classifier_factory import load_model_config
+from model.full_decoder.classifier_factory import SEQUENCE_MODEL_NAMES, load_model_config
 from utils.log_utils import capture_output_to_file
 from utils.string_utils import StringUtils
 
@@ -37,8 +37,8 @@ class TrainSequenceFullDecoderExperiment(BaseExperiment):
             if self.decoder_filter and model_name not in StringUtils.filter_by_match([model_name], self.decoder_filter):
                 print(f'Skipping decoder model {model_name}.')
                 continue
-            if 'lstm' not in model_name.lower():
-                raise ValueError('Only LSTM sequence model is supported.')
+            if not any(name in model_name.lower() for name in SEQUENCE_MODEL_NAMES):
+                raise ValueError(f'Only sequence models are supported: {SEQUENCE_MODEL_NAMES}.')
             uses_raw_data = True
 
             val_dataset_info = self.dataloader.get_info_for_split('val', raw=uses_raw_data)

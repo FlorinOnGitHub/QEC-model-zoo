@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any, Dict, Type, Tuple
 
+from model.full_decoder.attention.spacetime_transformer import SpacetimeTransformerClassifier
 from model.full_decoder.base_classifier import BaseClassifier
 from model.full_decoder.sequence.lstm_sequence_classifier import LSTMSequenceClassifier
 from model.full_decoder.neural.mlp import MLP
@@ -13,6 +14,9 @@ from model.full_decoder.tree_models.lightgbm import LightGBM
 from model.full_decoder.tree_models.xgboost import XGBoost
 from utils.file_utils import load_yaml
 from utils.string_utils import StringUtils
+
+# Models trained on the raw per-row sequences (get_train(raw=True)) instead of shot features.
+SEQUENCE_MODEL_NAMES = ('lstm', 'spacetime_transformer')
 
 
 def find_model_class(model_name: str) -> Type[BaseClassifier]:
@@ -44,6 +48,8 @@ def find_model_class(model_name: str) -> Type[BaseClassifier]:
     # Sequence models
     if model_name == 'lstm':
         return LSTMSequenceClassifier
+    if model_name == 'spacetime_transformer':
+        return SpacetimeTransformerClassifier
     else:
         raise NotImplementedError(f"Classifier {model_name} not implemented")
 
