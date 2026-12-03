@@ -3,6 +3,7 @@ dataset_id: datasets/croissant/02_google_surface_d3.json
 experiment_type: inference
 decoder_type: full-decoder
 random_seed: 42
+custom_features: none  # published features, as used for the existing checkpoints and paper results
 repetitions: 30
 decoder_configs:
 - param_path: experiments/model_checkpoints/train_full_decoders_neural_models_googled3/mlp/params.yaml

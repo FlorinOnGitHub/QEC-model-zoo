@@ -1,0 +1,38 @@
+# xgboost with the hyperparameters tuned for the paper on googled3 (published features), taken from
+# experiments/results/inference_full_decoders_tree_models_googled3/xgboost.json. Used to retrain on new features without retuning.
+model: XGBoost
+hyperparameters:
+  max_depth:
+    default: 10
+    value_type: int
+    log_scale: true
+    range:
+    - 2
+    - 10
+  alpha:
+    default: 0.39524216574692067
+    value_type: float
+    log_scale: true
+    range:
+    - 1e-8
+    - 1.0
+  lambda:
+    default: 0.03603527813812418
+    value_type: float
+    log_scale: true
+    range:
+    - 1e-8
+    - 1.0
+  eta:
+    default: 0.07262839455874208
+    value_type: float
+    log_scale: true
+    range:
+    - 0.01
+    - 0.3
+  epochs:
+    default: 500
+    value_type: ignore
+  batch_size:
+    default: 64
+    value_type: ignore

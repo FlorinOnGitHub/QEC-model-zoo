@@ -1,0 +1,13 @@
+experiment_name: train_full_decoders_tree_models_googled3_aligned_parity_neighbour
+dataset_id: datasets/croissant/02_google_surface_d3.json
+experiment_type: train
+decoder_type: full-decoder
+random_seed: 42
+custom_features:
+- aligned_detectors
+- flip_parity
+- neighbour_cofire
+decoder_configs:
+- params_path: experiments/configs/model/full-decoder/xgboost_tuned_googled3.yaml
+  params_save_path: experiments/model_checkpoints/train_full_decoders_tree_models_googled3_aligned_parity_neighbour/xgboost/params.yaml
+  checkpoint_save_path: experiments/model_checkpoints/train_full_decoders_tree_models_googled3_aligned_parity_neighbour/xgboost/checkpoint_best.json

@@ -1,0 +1,7 @@
+name: Spacetime Transformer
+description: Transformer encoder over every measured stabilizer of every detector row of a shot (one token each, plus a CLS token), with a learned relative attention bias indexed by the row offset, the offset on the plaquette grid and the basis pair. Distance-independent weights. Optional parity readout and masked-event auxiliary loss.
+model_family: Neural-network-based
+license_note: The transformer architecture is a general neural network architecture and is not itself subject to a software license. The implementation and model checkpoints may be licensed separately.
+model_checkpoint_license: Model checkpoints are licensed under the Apache License, Version 2.0, subject to the Commons Clause License Condition v1.0 (see the LICENSE file in this repository).
+citation: 'Related: Bausch et al., Learning high-accuracy error decoding for quantum processors, Nature 635, 834-840 (2024) (AlphaQubit: per-stabilizer tokens, attention within a round, recurrent in time).'
+parameter_configuration_file: experiments/configs/model/full-decoder/spacetime_transformer.yaml

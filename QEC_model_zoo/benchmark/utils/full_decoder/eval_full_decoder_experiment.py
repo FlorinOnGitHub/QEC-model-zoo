@@ -11,7 +11,7 @@ from analysis.metric import calculate_metric
 from data.croissant_data_loader import CroissantDataLoader
 from data.real.base_data_loader import BaseDataLoader
 from benchmark.utils.full_decoder.base_experiment import BaseExperiment
-from model.full_decoder.classifier_factory import load_model_config
+from model.full_decoder.classifier_factory import SEQUENCE_MODEL_NAMES, load_model_config
 from utils.string_utils import StringUtils
 import json
 
@@ -43,7 +43,7 @@ class EvalFullDecoderExperiment(BaseExperiment):
             if self.decoder_filter and model_name not in StringUtils.filter_by_match([model_name], self.decoder_filter):
                 print(f'Skipping decoder model {model_name}.')
                 continue
-            uses_raw_data = 'lstm' in model_name.lower()  # so far lstm is the only sequence model to use raw data
+            uses_raw_data = any(name in model_name.lower() for name in SEQUENCE_MODEL_NAMES)
             val_dataset_info = self.dataloader.get_info_for_split('val', raw=uses_raw_data)
             model_args = argparse.Namespace(
                 objective="classification" if val_dataset_info["n_classes"] > 1 else "binary",
@@ -81,6 +81,8 @@ class EvalFullDecoderExperiment(BaseExperiment):
             all_equal_preds = True
             for i in range(self.repetitions):
                 X_test, y_test, shot_features_test = self.dataloader.get_test(raw=uses_raw_data, include_shot_features=True)
+                if getattr(model, "shot_features_source", None) == "tabular":
+                    shot_features_test = self.dataloader.get_test()[0]  # the tabular features, as in training
                 batch_size_inference = getattr(model, 'batch_size_inference', None) # Some models use batching
                 if getattr(model, "n_shot_features", 0) > 0:
                     y_pred, exec_time_seconds = model.predict_with_timing(X_test, shot_features=shot_features_test)

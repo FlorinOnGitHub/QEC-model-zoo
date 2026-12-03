@@ -20,6 +20,10 @@ class Tee:
         for stream in self.streams:
             stream.flush()
 
+    def isatty(self):
+        # A terminal only if the real stream (the first one) is one.
+        return self.streams[0].isatty()
+
 
 @contextmanager
 def capture_output_to_file(path: Path) -> None:

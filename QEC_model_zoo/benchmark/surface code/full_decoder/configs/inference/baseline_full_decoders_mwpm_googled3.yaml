@@ -3,4 +3,5 @@ dataset_id: 'datasets/croissant/02_google_surface_d3.json'
 experiment_type: baseline
 decoder_type: 'full-decoder'
 random_seed: 42
+custom_features: none  # published features, as used for the existing checkpoints and paper results
 repetitions: 30

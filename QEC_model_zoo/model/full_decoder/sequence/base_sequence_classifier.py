@@ -1,3 +1,4 @@
+import time
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from pathlib import Path
@@ -218,6 +219,7 @@ class BaseRawSequenceClassifier(BaseClassifier, ABC):
             )
 
         for epoch in range(epochs):
+            epoch_start = time.perf_counter()
             train_loss = self._train_epoch(
                 train_loader,
                 optimizer,
@@ -227,9 +229,14 @@ class BaseRawSequenceClassifier(BaseClassifier, ABC):
             self.history["train_loss"].append(train_loss)
 
             val_loss = None
+            val_accuracy = None
             if val_loader is not None:
                 val_loss = self._evaluate_loss(val_loader, criterion)
                 self.history["val_loss"].append(val_loss)
+                # Set by subclasses whose _evaluate_loss also counts correct predictions.
+                val_accuracy = getattr(self, "last_eval_accuracy_", None)
+                if val_accuracy is not None:
+                    self.history.setdefault("val_accuracy", []).append(val_accuracy)
 
             if verbose_level >= 1:
                 msg = (
@@ -238,7 +245,12 @@ class BaseRawSequenceClassifier(BaseClassifier, ABC):
                 )
                 if val_loss is not None:
                     msg += f" - val_loss: {val_loss:.6f}"
-                print(msg)
+                    if val_accuracy is not None:
+                        msg += f" - val_acc: {val_accuracy:.4f}"
+                    if val_loss < best_val_loss:
+                        msg += " - BEST"
+                msg += f" - {time.perf_counter() - epoch_start:.0f}s"
+                print(msg, flush=True)
 
             raw_improved = False
             significant_improved = False

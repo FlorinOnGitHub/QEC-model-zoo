@@ -3,6 +3,7 @@ dataset_id: 'datasets/croissant/03_google_surface_d5.json'
 experiment_type: train-sequence
 decoder_type: 'full-decoder'
 random_seed: 42
+custom_features: none  # published features, as used for the existing checkpoints and paper results
 decoder_configs:
   - params_path: "experiments/configs/model/full-decoder/lstm.yaml"
     params_save_path: "experiments/model_checkpoints/train_full_decoders_sequence_models_googled5/lstm/params.yaml"

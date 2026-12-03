@@ -1,10 +1,12 @@
 import json
+import warnings
 from copy import copy, deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from data.real.base_data_loader import BaseDataLoader
 
@@ -41,6 +43,7 @@ class CroissantDataLoader(BaseDataLoader):
         seed: int = 42,
         data_fraction: float = 1.0,
         max_shots: int | None = None,
+        custom_features: str | List[str] | None = "default",
     ):
         """
         Initialize a croissant data loader.
@@ -48,12 +51,18 @@ class CroissantDataLoader(BaseDataLoader):
         :param croissant_path: Path to the croissant dataset metadata.
         :param seed: Random seed.
         :param data_fraction: Fraction of data to load.
+        :param custom_features: Custom feature set replacing the published features
+            (see data/custom_features.py). "default" uses the dataset's default
+            (aligned detectors for Google Surface d3/d5, none otherwise), a set name or a list
+            of set names (e.g. ["aligned_detectors", "flip_parity"]); None or
+            "none" keeps the published features.
         :param max_shots: (optional) Maximum number of shots to load in train/test/validation data.
         """
         # Load relevant croissant metadata
         with open(croissant_path, "r") as f:
             self.croissant_metadata = json.load(f)
 
+        self.croissant_path = Path(croissant_path)
         self.seed = seed
         self.shot_column = self.croissant_metadata["shotColumn"]
         self.num_rounds_column = self.croissant_metadata["nRoundsColumn"]
@@ -72,7 +81,30 @@ class CroissantDataLoader(BaseDataLoader):
         print("Loading test data from {}".format(test_path))
         df_shots_test = pd.read_parquet(test_path)
         print("Loading raw data from {}".format(raw_path))
-        df_raw = pd.read_parquet(raw_path)
+        # Only read the raw columns the loader uses: per-row string columns (code, basis, ...)
+        # alone take several GB for the Google surface code datasets.
+        raw_columns = list(dict.fromkeys(
+            [self.shot_column, self.croissant_metadata.get("rawRoundColumn")]
+            + list(self.croissant_metadata.get("rawFeatures", []))
+            + self.get_shot_feature_columns()
+        ))
+        available_raw = set(pq.read_schema(raw_path).names)
+        df_raw = pd.read_parquet(raw_path, columns=[c for c in raw_columns if c and c in available_raw])
+
+        if custom_features == "default":
+            from data.custom_features import DEFAULT_CUSTOM_FEATURES
+
+            custom_features = DEFAULT_CUSTOM_FEATURES.get(self.dataset_name)
+        feature_sets = [custom_features] if isinstance(custom_features, str) else list(custom_features or [])
+        if "aligned_detectors" in feature_sets:
+            # Sequence models read the raw rows: align their first and last rows too.
+            from data.custom_features import align_raw_rows, dataset_boundary_slots
+
+            slots = dataset_boundary_slots(pd.concat([df_shots_train[["num_rounds", "stim_file"]],
+                                                      df_shots_test[["num_rounds", "stim_file"]]]))
+            align_raw_rows(df_raw, slots, self.shot_column, self.croissant_metadata["rawRoundColumn"],
+                           list(self.croissant_metadata["rawFeatures"]))
+            print("Aligned the first and last raw rows of every shot to the middle-row detector order.")
 
         # Take subset of dataframe while retaining order
         df_shots_train = self._df_subset(df_shots_train)
@@ -105,6 +137,13 @@ class CroissantDataLoader(BaseDataLoader):
         self.raw_train_df = get_raw_df_from_shot_ids(df_raw, train_shot_ids)
         self.raw_val_df = get_raw_df_from_shot_ids(df_raw, val_shot_ids)
         self.raw_test_df = get_raw_df_from_shot_ids(df_raw, test_shot_ids)
+        del df_raw
+
+        if custom_features not in (None, "none"):
+            self.add_custom_features(custom_features)
+        else:
+            print("Using the published features.")
+        self.custom_features = None if custom_features in (None, "none") else custom_features
 
     def get_feature_columns(
         self,
@@ -346,34 +385,36 @@ class CroissantDataLoader(BaseDataLoader):
                 f"Raw features missing from dataframe: {missing_features}"
             )
 
-        raw_df = raw_df.sort_values(
-            [self.shot_column, self.croissant_metadata["rawRoundColumn"]]
-        )
+        # One sort and one split instead of a per-shot groupby: the groupby loop took
+        # ~10 min and several GB on the 1.9M-shot d3 training split. Only the needed
+        # columns are copied, and each sequence is a view into one float32 array.
+        round_column = self.croissant_metadata["rawRoundColumn"]
+        raw_df = raw_df[
+            [self.shot_column, round_column, *raw_features]
+        ].sort_values([self.shot_column, round_column])
 
-        grouped = {
-            shot_id: group[raw_features].to_numpy(dtype=np.float32)
-            for shot_id, group in raw_df.groupby(
-                self.shot_column,
-                sort=False,
-            )
-        }
+        shots = raw_df[self.shot_column].to_numpy()
+        values = raw_df[raw_features].to_numpy(dtype=np.float32)
+        del raw_df
 
-        try:
-            sequences = [
-                grouped[shot_id]
-                for shot_id in shot_ids
-            ]
-        except KeyError as e:
-            raise ValueError(
-                f"No raw data found for shot_id={e.args[0]}"
-            ) from e
+        starts = np.flatnonzero(shots[1:] != shots[:-1]) + 1
+        sequences = np.split(values, starts)
+        shot_index = pd.Index(shots[np.r_[0, starts]] if len(shots) else shots)
+
+        positions = shot_index.get_indexer(shot_ids)
+        if (positions < 0).any():
+            missing = shot_ids[int(np.flatnonzero(positions < 0)[0])]
+            raise ValueError(f"No raw data found for shot_id={missing}")
 
         X = np.empty(
-            len(sequences),
+            len(positions),
             dtype=object,
         )
 
-        X[:] = sequences
+        # Item by item: a slice assignment would try to broadcast if all shots had
+        # the same number of rows.
+        for i, position in enumerate(positions):
+            X[i] = sequences[position]
         return X
 
     def raw_df_to_features_and_labels(
@@ -762,6 +803,49 @@ class CroissantDataLoader(BaseDataLoader):
                 }
 
         return {}
+
+    def add_custom_features(self, names: str | List[str]) -> None:
+        """
+        Apply custom feature sets (see FEATURE_SETS in data/custom_features.py) to the
+        train, validation and test splits. Labels, shot order and splits are kept.
+
+        :param names: One feature set or a list of them, applied in order.
+            'aligned_detectors': replaces the published features with the same features
+                recomputed after aligning boundary-row detectors with the middle rows.
+            'flip_parity': adds the feature group 'parity', one bit per memory-basis
+                stabilizer (parity of its detection events over the shot).
+        """
+        from data.custom_features import FEATURE_SETS, load_or_build
+
+        for name in [names] if isinstance(names, str) else list(names):
+            if name not in FEATURE_SETS:
+                raise ValueError(f"Unknown custom feature set {name!r}; known: {list(FEATURE_SETS)}")
+            group = FEATURE_SETS[name]["group"]
+            features = load_or_build(self.croissant_path, name)
+            for attr in ("_train_df", "_val_df", "_test_df"):
+                df = getattr(self, attr)
+                missing = ~df[self.shot_column].isin(features.index)
+                if missing.any():
+                    raise ValueError(f"{attr}: {missing.sum()} shots have no custom features '{name}'.")
+                columns = [c for c in features.columns if c in df.columns] if group is None else list(features.columns)
+                rows = features.index.get_indexer(df[self.shot_column])
+                if group is None:
+                    for column in columns:  # column by column: no second copy of the whole split
+                        df[column] = features[column].to_numpy()[rows]
+                else:
+                    # New columns in one block; pandas warns about fragmentation per inserted column.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", pd.errors.PerformanceWarning)
+                        df[columns] = features[columns].to_numpy()[rows]
+            if group is None:
+                print(f"Custom features '{name}': replaced {len(columns)} feature columns.")
+            else:
+                # Register the new group so df_to_features_and_labels selects it by default.
+                self.croissant_metadata["featureGroupsMapping"][group] = list(features.columns)
+                measured = self.croissant_metadata.get("variableMeasured")
+                if measured is not None and group not in measured:
+                    measured.append(group)
+                print(f"Custom features '{name}': added feature group '{group}' ({len(columns)} columns).")
 
     def get_stim_file_mapping(self) -> Path:
         """
