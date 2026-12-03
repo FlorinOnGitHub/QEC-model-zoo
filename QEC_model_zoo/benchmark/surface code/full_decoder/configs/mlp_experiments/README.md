@@ -55,3 +55,16 @@ Notes:
   consecutive rounds and the rate and parity of isolated events (no partner within one round). Neighbours come from the
   stabilizer coordinates alone (same type, 2 apart along an axis, or diagonal for the one-round lags), which reproduces
   the pairs of the circuit's detector error model; no noise model or decoder output is used.
+
+## + time_segments features (2026-12-03)
+
+Same configs as the `*_aligned_parity_neighbour` runs, with the `time_segments` feature set added
+(`*_aligned_parity_neighbour_time.yaml`; time pairing + segments, see `data/custom_features.py`).
+
+| Run | Accuracy | LER per round | vs without |
+|---|---|---|---|
+| `googled3_bs256_lr1e-3_valloss_l2_aligned_parity_neighbour_time` | 0.7184 | 0.0338 | +0.15 (McNemar p = 0.008) |
+| `googled5_2x256_valloss_l2_aligned_parity_neighbour_time` | 0.6311 | 0.0577 | +0.15 (p = 0.23) |
+
+Much smaller than for XGBoost (+0.95 / +2.22): the MLP already builds most of the pairing information
+from the per-detector features.
