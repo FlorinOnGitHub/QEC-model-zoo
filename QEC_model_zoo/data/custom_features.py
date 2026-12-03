@@ -335,6 +335,70 @@ def neighbour_features(A: np.ndarray, layout: Dict[str, np.ndarray]) -> Dict[str
     return f
 
 
+def time_segment_features(A: np.ndarray, layout: Dict[str, np.ndarray],
+                          segments: tuple = (2, 4)) -> Dict[str, np.ndarray]:
+    """Measurement-like vs data-like events, and where in the shot things happened.
+
+    1. Pairing in time. A measurement error gives two events at the same stabilizer in consecutive
+       rows; they cancel and never flip the logical. Events are paired greedily in time (an event
+       pairs with an unpaired event of the same stabilizer in the previous row, so a run of three
+       events is one pair plus one unpaired event); what is left ("unpaired") is what data-qubit
+       errors leave behind. Per stabilizer (both bases): ``det_{k}_tpair_rate`` (pairs per row
+       transition), ``det_{k}_unpaired_rate`` (per row), ``det_{k}_unpaired_parity``; totals
+       ``tpair_rate``, ``unpaired_rate``, ``unpaired_memory_rate``, ``unpaired_memory_parity``.
+    2. Segments. The rows of a shot are cut into K contiguous segments (K in ``segments``, fixed, so
+       the number of columns does not depend on the shot length; segments of short shots can be
+       empty and are then 0). Per segment j: ``seg{K}_{j}_event_rate`` and ``seg{K}_{j}_unpaired_rate``
+       (per measured detector), and per memory-basis stabilizer ``seg{K}_{j}_det_{k}_parity``: the
+       parity of its events in the segment = its net syndrome change over the segment (the XOR over
+       segments is the whole-shot ``flip_parity``). For K = 2 also every stabilizer's event rate per
+       half (``seg2_{j}_det_{k}_rate``).
+
+    :param A: Aligned int8 array (n_shots, n_rows, n_detectors): 1 event, 0 none, -1 not measured.
+    :param layout: ``dataset_layout`` output.
+    """
+    S, n, D = A.shape
+    one = A == 1
+    measured = A >= 0
+    mem = np.sort(layout["slots"])
+    paired = np.zeros_like(one)
+    open_ = np.zeros((S, D), dtype=bool)
+    for t in range(n):
+        p = one[:, t] & open_
+        paired[:, t] |= p
+        if t:
+            paired[:, t - 1] |= p
+        open_ = one[:, t] & ~p
+    unpaired = one & ~paired
+
+    f: Dict[str, np.ndarray] = {}
+    pairs = paired.sum(1) / 2.0                                   # (S, D)
+    lone = unpaired.sum(1)                                        # (S, D)
+    for k in range(D):
+        f[f"det_{k}_tpair_rate"] = pairs[:, k] / max(n - 1, 1)
+        f[f"det_{k}_unpaired_rate"] = lone[:, k] / n
+        f[f"det_{k}_unpaired_parity"] = (lone[:, k] % 2).astype(np.float64)
+    f["tpair_rate"] = pairs.sum(1) / max(n - 1, 1)
+    f["unpaired_rate"] = lone.sum(1) / n
+    f["unpaired_memory_rate"] = lone[:, mem].sum(1) / n
+    f["unpaired_memory_parity"] = (lone[:, mem].sum(1) % 2).astype(np.float64)
+
+    for K in segments:
+        bounds = [int(np.floor(j * n / K)) for j in range(K + 1)]
+        for j in range(K):
+            rows = slice(bounds[j], bounds[j + 1])
+            n_rows = bounds[j + 1] - bounds[j]
+            cells = np.maximum(measured[:, rows].sum((1, 2)), 1)
+            f[f"seg{K}_{j}_event_rate"] = one[:, rows].sum((1, 2)) / cells
+            f[f"seg{K}_{j}_unpaired_rate"] = unpaired[:, rows].sum((1, 2)) / cells
+            for k in mem:
+                f[f"seg{K}_{j}_det_{int(k)}_parity"] = (one[:, rows, k].sum(1) % 2).astype(np.float64)
+            if K == 2:
+                for k in range(D):
+                    f[f"seg2_{j}_det_{k}_rate"] = one[:, rows, k].sum(1) / max(n_rows, 1)
+    return f
+
+
 # Custom feature sets. group=None: replaces the published columns of the same name;
 # otherwise: new columns, added to the loader as a new feature group of that name.
 FEATURE_SETS = {
@@ -344,6 +408,8 @@ FEATURE_SETS = {
                     "compute": lambda A, distance, layout: flip_parity_features(A, layout["slots"])},
     "neighbour_cofire": {"cache": "neighbour_cofire_features.parquet", "group": "neighbour",
                          "compute": lambda A, distance, layout: neighbour_features(A, layout)},
+    "time_segments": {"cache": "time_segment_features.parquet", "group": "segments",
+                      "compute": lambda A, distance, layout: time_segment_features(A, layout)},
 }
 
 

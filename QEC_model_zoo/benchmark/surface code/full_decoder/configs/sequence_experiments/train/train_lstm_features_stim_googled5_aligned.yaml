@@ -1,0 +1,10 @@
+experiment_name: train_full_decoders_sequence_models_googled5_aligned_features_stim
+dataset_id: datasets/croissant/03_google_surface_d5.json
+experiment_type: train-sequence
+decoder_type: full-decoder
+random_seed: 42
+custom_features: [aligned_detectors, flip_parity, neighbour_cofire]  # warm start from the Stim-pre-trained d5 LSTM
+decoder_configs:
+- params_path: experiments/configs/model/full-decoder/lstm_features_stim_warmstart_googled5.yaml
+  params_save_path: experiments/model_checkpoints/train_full_decoders_sequence_models_googled5_aligned_features_stim/lstm/params.yaml
+  checkpoint_save_path: experiments/model_checkpoints/train_full_decoders_sequence_models_googled5_aligned_features_stim/lstm/checkpoint_best.pt

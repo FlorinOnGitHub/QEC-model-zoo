@@ -57,6 +57,9 @@ class TrainSequenceFullDecoderExperiment(BaseExperiment):
             self.model_args = model_args
 
             model_args.model_name = model_name
+            # Models that support it save their best weights here during training (not only at the
+            # end) and a resume file next to it, so a stopped run continues when restarted.
+            model_parameters["checkpoint_save_path"] = str(decoder_checkpoint_save_path)
             model = ModelClass(model_parameters, model_args)
 
             time_str = datetime.now().strftime("%Y%m%d-%H%M%S")

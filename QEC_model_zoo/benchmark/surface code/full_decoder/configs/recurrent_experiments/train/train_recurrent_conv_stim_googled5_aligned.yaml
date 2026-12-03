@@ -1,0 +1,10 @@
+experiment_name: train_full_decoders_recurrent_models_googled5_aligned_stim
+dataset_id: datasets/croissant/03_google_surface_d5.json
+experiment_type: train-sequence
+decoder_type: full-decoder
+random_seed: 42
+custom_features: aligned_detectors
+decoder_configs:
+- params_path: experiments/configs/model/full-decoder/recurrent_conv_stim.yaml
+  params_save_path: experiments/model_checkpoints/train_full_decoders_recurrent_models_googled5_aligned_stim/recurrent_conv/params.yaml
+  checkpoint_save_path: experiments/model_checkpoints/train_full_decoders_recurrent_models_googled5_aligned_stim/recurrent_conv/checkpoint_best.pt

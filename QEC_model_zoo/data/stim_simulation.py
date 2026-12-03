@@ -3,7 +3,9 @@
 Used to pre-train sequence decoders before fine-tuning on the experimental shots. Each shot is
 simulated with the ``circuit_noisy.stim`` of a real experiment (the circuit the ``stim_file``
 column points to), with the same mix of experiments as the training split. Only the circuits are
-used; no detector error model fitted to the experimental shots.
+used; no detector error model fitted to the experimental shots. ``noise_scale`` multiplies every
+noise probability of the circuit (the circuits' noise is somewhat weaker than the hardware's: d5
+event rate 14.2 % simulated vs 15.5 % measured).
 
 Output layout (same as ``align_raw_rows``): one row per detector layer, one column per stabilizer
 in middle-row order, 1 / 0 for a detection event, -1 where the stabilizer was not measured (the
@@ -22,12 +24,41 @@ import pandas as pd
 from data.custom_features import _repo_path
 
 
+# Noise channels whose arguments are probabilities, with the largest meaningful value of each.
+_NOISE_CAPS = {"DEPOLARIZE1": 0.75, "DEPOLARIZE2": 15 / 16, "X_ERROR": 0.5, "Y_ERROR": 0.5, "Z_ERROR": 0.5}
+_MEASUREMENTS = {"M", "MZ", "MX", "MY", "MR", "MRZ", "MRX", "MRY"}  # optional flip probability argument
+
+
+def scale_noise(circuit, scale: float):
+    """Copy of a Stim circuit with every noise probability multiplied by ``scale``."""
+    import stim
+
+    out = stim.Circuit()
+    for instruction in circuit:
+        if isinstance(instruction, stim.CircuitRepeatBlock):
+            out.append(stim.CircuitRepeatBlock(instruction.repeat_count,
+                                               scale_noise(instruction.body_copy(), scale)))
+            continue
+        name, args = instruction.name, instruction.gate_args_copy()
+        if name in _NOISE_CAPS or (name in _MEASUREMENTS and args):
+            cap = _NOISE_CAPS.get(name, 0.5)
+            args = [min(a * scale, cap) for a in args]
+            out.append(stim.CircuitInstruction(name, instruction.targets_copy(), args))
+        elif name.startswith(("PAULI_CHANNEL", "E", "ELSE_CORRELATED_ERROR", "HERALDED")) and args:
+            raise ValueError(f"scale_noise: {name} is not supported.")
+        else:
+            out.append(instruction)
+    return out
+
+
 @lru_cache(maxsize=None)
-def _compiled(circuit_path: str):
+def _compiled(circuit_path: str, noise_scale: float = 1.0):
     """Circuit, its detector layers (sizes in detector order), for one circuit file."""
     import stim
 
     circuit = stim.Circuit.from_file(str(_repo_path(circuit_path)))
+    if noise_scale != 1.0:
+        circuit = scale_noise(circuit, noise_scale)
     coords = circuit.get_detector_coordinates()
     times = [coords[d][2] for d in sorted(coords)]
     if times != sorted(times):
@@ -43,15 +74,16 @@ def circuit_mix(shot_df: pd.DataFrame) -> List[Tuple[str, float]]:
 
 
 def simulate_circuit(circuit_path: str, n_shots: int, memory_slots: np.ndarray, n_stabilizers: int,
-                     seed: int) -> Tuple[np.ndarray, np.ndarray]:
+                     seed: int, noise_scale: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """Simulate ``n_shots`` shots of one circuit.
 
     :param circuit_path: Stim circuit (as in the ``stim_file`` column).
     :param memory_slots: Middle-row column of each first/last-layer detector.
     :param n_stabilizers: Columns per row (stabilizers in a middle layer).
+    :param noise_scale: Factor on every noise probability of the circuit.
     :return: int8 array (n_shots, n_layers, n_stabilizers) and uint8 labels (n_shots,).
     """
-    circuit, sizes = _compiled(circuit_path)
+    circuit, sizes = _compiled(circuit_path, float(noise_scale))
     n_memory = len(memory_slots)
     if sizes[0] != n_memory or sizes[-1] != n_memory or (sizes[1:-1] != n_stabilizers).any():
         raise ValueError(f"{circuit_path}: detector layers {sizes.tolist()} do not match the layout.")
@@ -67,7 +99,7 @@ def simulate_circuit(circuit_path: str, n_shots: int, memory_slots: np.ndarray, 
 
 
 def simulate_mix(mix: List[Tuple[str, float]], n_shots: int, memory_slots, n_stabilizers: int,
-                 seed: int) -> Dict[str, np.ndarray]:
+                 seed: int, noise_scale: float = 1.0) -> Dict[str, np.ndarray]:
     """Simulate about ``n_shots`` shots spread over the experiments of ``mix``.
 
     :return: Packed shots: ``data`` int8 (total rows, n_stabilizers) with the rows of each shot
@@ -81,7 +113,7 @@ def simulate_mix(mix: List[Tuple[str, float]], n_shots: int, memory_slots, n_sta
         if count == 0:
             continue
         shots, y = simulate_circuit(path, int(count), memory_slots, n_stabilizers,
-                                    seed=int(rng.integers(2**31)))
+                                    seed=int(rng.integers(2**31)), noise_scale=noise_scale)
         data.append(shots.reshape(-1, n_stabilizers))
         lengths.append(np.full(count, shots.shape[1], dtype=np.int64))
         labels.append(y)

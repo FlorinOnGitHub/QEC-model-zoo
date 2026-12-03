@@ -1,0 +1,14 @@
+experiment_name: inference_full_decoders_tree_models_googled5_aligned_parity_neighbour_time
+dataset_id: datasets/croissant/03_google_surface_d5.json
+experiment_type: inference
+decoder_type: full-decoder
+random_seed: 42
+custom_features:
+- aligned_detectors
+- flip_parity
+- neighbour_cofire
+- time_segments
+repetitions: 1
+decoder_configs:
+- param_path: experiments/model_checkpoints/train_full_decoders_tree_models_googled5_aligned_parity_neighbour_time/xgboost/params.yaml
+  checkpoint_path: experiments/model_checkpoints/train_full_decoders_tree_models_googled5_aligned_parity_neighbour_time/xgboost/checkpoint_best.json

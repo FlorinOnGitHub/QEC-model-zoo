@@ -1,0 +1,69 @@
+model: lstm
+# LSTM + features hybrid, warm-started from the Stim-pre-trained plain d5 LSTM (lstm_stim.yaml, weights saved
+# at the end of pre-training, before its own fine-tuning): LSTM and head copied, the head's weights for the
+# 419 tabular features start at zero, then fine-tuned on the real shots. Same starting point as the plain
+# fine-tuning in train_lstm_stim_googled5_aligned, so the two runs differ only in the features.
+hyperparameters:
+  init_checkpoint:
+    default: experiments/model_checkpoints/pretrained/lstm_stim_google_surface_d5.pt
+    value_type: ignore
+  hidden_size:
+    default: 64
+    value_type: ignore
+  num_layers:
+    default: 2
+    value_type: ignore
+  dropout:
+    default: 0.05
+    value_type: float
+    range: [0.01, 0.2]
+  shot_features:
+    default: tabular
+    value_type: ignore
+  standardize_shot_features:
+    default: true
+    value_type: ignore
+  hidden_out:
+    default: 24
+    value_type: ignore
+  head_dropout:
+    default: 0.1
+    value_type: ignore
+  optimizer:
+    default: adamw
+    value_type: ignore
+  weight_decay:
+    default: 0.01
+    value_type: float
+    range: [1e-4, 1e-1]
+  learning_rate:
+    default: 1e-4
+    value_type: float
+    range: [1e-4, 5e-3]
+  lr_scheduler:
+    default: plateau
+    value_type: ignore
+  lr_factor:
+    default: 0.5
+    value_type: ignore
+  lr_patience:
+    default: 2
+    value_type: ignore
+  min_lr:
+    default: 1e-6
+    value_type: ignore
+  batch_size:
+    default: 64
+    value_type: ignore
+  epochs:
+    default: 40
+    value_type: ignore
+  verbose:
+    default: 2
+    value_type: ignore
+  patience:
+    default: 6
+    value_type: ignore
+  early_stopping:
+    default: true
+    value_type: ignore

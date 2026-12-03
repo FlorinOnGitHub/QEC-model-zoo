@@ -232,6 +232,86 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
             standardize_shot_features=bool(self.params.get("standardize_shot_features", False)),
         )
 
+    def _pretrain(self, dataloader, val_loader: DataLoader, verbose_level: int = 1) -> None:
+        """
+        Pre-train on fresh Stim shots every epoch: the training split's circuits in the same mix,
+        noise probabilities multiplied by ``pretrain_noise_scale``, in the aligned raw-row layout.
+        Early stopping on the real validation loss; the best weights are kept (and saved to
+        ``pretrain_save_path``, where "{dataset}" becomes the dataset name).
+        """
+        import pandas as pd
+
+        from data.custom_features import dataset_boundary_slots
+        from data.stim_simulation import circuit_mix, simulate_mix
+
+        p = self.params
+        frames = [df[["num_rounds", "stim_file"]] for df in (dataloader._train_df, dataloader._test_df)]
+        slots = dataset_boundary_slots(pd.concat(frames))  # the same alignment as the real raw rows
+        mix = circuit_mix(dataloader._train_df)
+        n_shots = int(p.get("pretrain_shots_per_epoch", 500_000))
+        noise_scale = float(p.get("pretrain_noise_scale", 1.0))
+        epochs = int(p["pretrain_epochs"])
+        patience = int(p.get("pretrain_patience", 3))
+        seed = int(getattr(getattr(self, "args", None), "seed", 0) or 0)
+        lr = float(p.get("pretrain_learning_rate", p.get("learning_rate", 1e-3)))
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr,
+                                      weight_decay=float(p.get("weight_decay", 0.01)))
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=float(p.get("lr_factor", 0.5)),
+            patience=int(p.get("pretrain_lr_patience", 1)), min_lr=float(p.get("min_lr", 1e-5)))
+        criterion = self._build_loss()
+        gradient_clip = p.get("gradient_clip", 1.0)
+        history = {"train_loss": [], "val_loss": [], "val_accuracy": [], "learning_rate": []}
+        best_loss, best_state, best_epoch, stale = float("inf"), None, 0, 0
+        if verbose_level >= 1:
+            print(f"--- pretrain phase: up to {epochs} epochs of {n_shots:,} fresh Stim shots from {len(mix)} "
+                  f"circuits, noise x{noise_scale}, lr {lr:.1e}, patience {patience} ---", flush=True)
+
+        for epoch in range(epochs):
+            start = time.perf_counter()
+            sim = simulate_mix(mix, n_shots, slots, self.n_features, seed=seed * 1000 + epoch + 1,
+                               noise_scale=noise_scale)
+            X = np.split(sim["data"].astype(np.float32), np.cumsum(sim["lengths"])[:-1])
+            loader = self._make_torch_loader(X, sim["labels"], shuffle=True)
+            del sim, X
+            train_loss = self._train_epoch(loader, optimizer, criterion, gradient_clip)
+            del loader
+            val_loss = self._evaluate_loss(val_loader, criterion)
+            lr_now = optimizer.param_groups[0]["lr"]
+            scheduler.step(val_loss)
+            improved = val_loss < best_loss
+            for key, value in (("train_loss", train_loss), ("val_loss", val_loss),
+                               ("val_accuracy", self.last_eval_accuracy_), ("learning_rate", lr_now)):
+                history[key].append(value)
+            if verbose_level >= 1:
+                print(f"[pretrain] Epoch {epoch + 1:03d}/{epochs} - train_loss (Stim): {train_loss:.6f} "
+                      f"- val_loss (real): {val_loss:.6f} - val_acc: {self.last_eval_accuracy_:.4f} "
+                      f"- lr: {lr_now:.1e}{' - BEST' if improved else ''} "
+                      f"- {time.perf_counter() - start:.0f}s", flush=True)
+            if improved:
+                best_loss, best_epoch, stale = val_loss, epoch + 1, 0
+                best_state = {key: value.detach().cpu().clone() for key, value in self.model.state_dict().items()}
+            else:
+                stale += 1
+                if stale >= patience:
+                    if verbose_level >= 1:
+                        print(f"[pretrain] Early stopping at epoch {epoch + 1}; best val_loss {best_loss:.6f} "
+                              f"(epoch {best_epoch}).")
+                    break
+
+        self.model.load_state_dict(best_state)
+        self.model.to(self.device)
+        self.pretrain_history_ = history
+        if p.get("pretrain_save_path"):
+            name = str(getattr(dataloader, "dataset_name", "dataset")).lower().replace(" ", "_")
+            path = Path(str(p["pretrain_save_path"]).format(dataset=name))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"model_state_dict": self.model.state_dict(), "params": dict(p),
+                        "n_features": self.n_features, "model_name": self.model_name, "history": history,
+                        "best_epoch": best_epoch, "best_val_loss": best_loss}, path)
+            if verbose_level >= 1:
+                print(f"Saved pre-trained weights to {path}")
+
     def _warm_start(self, path, verbose_level: int = 1) -> None:
         """
         Copy a trained LSTM into this model (warm start). The source may have been trained without
@@ -355,11 +435,13 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
         """Fit using shot columns listed in Croissant metadata, when present."""
         tabular = self.shot_features_source == "tabular"
         resolved_columns = [] if tabular else dataloader.get_shot_feature_columns()
+        pretrain = int(self.params.get("pretrain_epochs", 0) or 0) > 0
         if not tabular and not resolved_columns:
             self.n_shot_features = 0
             self.params["shot_feature_size"] = 0
             self.params.pop("shot_feature_columns_ordered", None)
-            return super().fit(dataloader)
+            if not (pretrain or self.params.get("init_checkpoint")):
+                return super().fit(dataloader)
 
         verbose_level = self._verbose_level()
         if verbose_level >= 1:
@@ -376,6 +458,14 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
                 shot_val = dataloader.get_val()[0]
             except (AttributeError, ValueError):
                 X_val, y_val, shot_val = None, None, None
+        elif not resolved_columns:
+            # Sequence only (no shot features): plain LSTM with Stim pre-training or a warm start.
+            X_train, y_train = dataloader.get_train(raw=True)
+            shot_train, shot_val = None, None
+            try:
+                X_val, y_val = dataloader.get_val(raw=True)
+            except (AttributeError, ValueError):
+                X_val, y_val = None, None
         else:
             self.params["shot_feature_columns_ordered"] = resolved_columns
             X_train, y_train, shot_train = dataloader.get_train(
@@ -392,20 +482,22 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
 
         X_train, self.n_features = self._validate_X(X_train)
         y_train = self._validate_y(y_train, len(X_train))
-        shot_train = self._validate_shot_features(shot_train, len(X_train))
-        self.n_shot_features = shot_train.shape[1]
-        self.params["shot_feature_size"] = self.n_shot_features
+        if shot_train is not None:
+            shot_train = self._validate_shot_features(shot_train, len(X_train))
+            self.n_shot_features = shot_train.shape[1]
+            self.params["shot_feature_size"] = self.n_shot_features
 
         if X_val is not None and len(X_val) > 0:
             X_val, val_n_features = self._validate_X(X_val)
             y_val = self._validate_y(y_val, len(X_val))
-            shot_val = self._validate_shot_features(shot_val, len(X_val))
+            if shot_train is not None:
+                shot_val = self._validate_shot_features(shot_val, len(X_val))
             if val_n_features != self.n_features:
                 raise ValueError(
                     "Training and validation sequences have different "
                     "feature counts."
                 )
-            if shot_val.shape[1] != self.n_shot_features:
+            if shot_train is not None and shot_val.shape[1] != self.n_shot_features:
                 raise ValueError(
                     "Training and validation shot-level feature counts differ."
                 )
@@ -432,6 +524,14 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
             )
         )
 
+        if pretrain:
+            if self.n_shot_features:
+                raise ValueError("Stim pre-training needs a model without shot features: pre-train the "
+                                 "plain LSTM, then warm-start the hybrid from it (init_checkpoint).")
+            if val_loader is None:
+                raise ValueError("Stim pre-training needs a validation split (early stopping on real shots).")
+            self._pretrain(dataloader, val_loader, verbose_level)
+
         optimizer = self._build_optimizer()
         criterion = self._build_loss()
         scheduler = None
@@ -445,6 +545,8 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
                 min_lr=float(self.params.get("min_lr", 1e-5)),
             )
         self.history = {"train_loss": [], "val_loss": []}
+        if pretrain:
+            self.history["pretrain"] = self.pretrain_history_
 
         epochs = int(self.params.get("epochs", 50))
         gradient_clip = self.params.get("gradient_clip", 1.0)
@@ -461,14 +563,14 @@ class LSTMSequenceClassifier(BaseRawSequenceClassifier):
         saved_any_checkpoint = False
         self.best_epoch_ = None
         self.best_val_loss_ = None
-        if self.params.get("init_checkpoint") and val_loader is not None:
-            # Epoch 0: the warm-started model reproduces the source model, so it is the baseline
+        if (self.params.get("init_checkpoint") or pretrain) and val_loader is not None:
+            # Epoch 0: the warm-started (or pre-trained) model, so it is the baseline
             # that training has to beat (and the weights kept if no epoch beats it).
             best_val_loss = self._evaluate_loss(val_loader, criterion)
             self.best_val_loss_, self.best_epoch_ = best_val_loss, 0
             best_state = {key: value.detach().cpu().clone() for key, value in self.model.state_dict().items()}
             if verbose_level >= 1:
-                print(f"Epoch 000 (warm start) - val_loss: {best_val_loss:.6f} "
+                print(f"Epoch 000 ({'after pre-training' if pretrain else 'warm start'}) - val_loss: {best_val_loss:.6f} "
                       f"- val_acc: {self.last_eval_accuracy_:.4f}", flush=True)
 
         for epoch in range(epochs):

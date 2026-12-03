@@ -20,6 +20,8 @@ python QEC_model_zoo/main.py --experiment "QEC_model_zoo/benchmark/surface code/
 | `lstm_features_googled3_aligned` | ~30 of 40 (0.4519) | 0.7514 | 0.0275 | – |
 | `lstm_features_googled5_aligned` | stopped at epoch 21 (val 0.592, learning far slower than the plain LSTM) | – | – | – |
 | `lstm_features_warmstart_googled5_aligned` | 2 of 10 (0.5370; epoch 0 = 0.5380) | 0.6683 | 0.0462 | – |
+| `lstm_stim_googled5_aligned` (Stim pre-training x1.1, then real) | pre-train 30 of 30 (0.4811), fine-tune 4 of 10 (0.4768) | **0.7252** | **0.0326** | – |
+| `lstm_features_stim_googled5_aligned` (same pre-trained weights, + 419 features, warm start) | 3 of 9 (0.4793; epoch 0 = 0.4811) | 0.7232 | 0.0330 | – |
 
 d3: aligning the rows changes nothing (d5: +4 points). Test accuracy per detector-row count, d3 aligned LSTM vs
 MLP (aligned + parity + neighbour features): 2 rows 98.4 / 98.4, 10 rows 79.1 / 76.8, 18 rows 67.0 / 61.9,
@@ -30,6 +32,12 @@ flip_parity, neighbour_cofire]`, 135 columns for d3) concatenated to the final h
 inside the network (`shot_features: tabular`). Head 64 units, dropout 0.1, AdamW with weight decay 0.01,
 learning rate halved after 2 epochs without validation improvement, patience 10
 (`experiments/configs/model/full-decoder/lstm_features.yaml`).
+d5 Stim pre-training (`lstm_stim.yaml`): plain LSTM pre-trained on 30 x 1M fresh Stim shots (Google's
+circuit_noisy.stim, noise x1.1 to match the d5 event rate), early stopping on the real validation loss,
+then fine-tuned on the real shots. Pre-training alone: real val 71.97% (plain LSTM 66.7%); still
+improving at epoch 30 (stopped by the epoch limit). Fine-tuning: +0.3 points. Test 72.52% / LER 3.26%
+(plain 66.52% / 4.70%; McNemar p ~ 0), above Google's PyMatching at every length from 4 rows (all shots:
+71.10%, LER 3.55% in the repo metric), below the tensor-network decoder (76.92%).
 d5: trained from scratch, the hybrid took the features' shortcut (MLP-like, val loss stuck at ~0.59 vs
 0.538 for the plain LSTM), so it was stopped. Warm start instead (`lstm_features_warmstart_googled5.yaml`,
 `init_checkpoint`): LSTM and head copied from the plain d5 LSTM, feature weights zero, lr 1e-4. Test 66.83%

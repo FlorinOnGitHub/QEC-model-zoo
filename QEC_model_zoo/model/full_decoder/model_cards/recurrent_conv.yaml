@@ -1,0 +1,7 @@
+name: Recurrent Conv Decoder
+description: Recurrent convolutional decoder. Each stabilizer keeps a state on the 2D plaquette grid (X and Z stabilizers as a checkerboard); every detector row updates all states with a convolutional GRU (3x3 convolutions mix each stabilizer with its neighbours). After the last row, residual conv blocks and pooling give the logical-flip logit. Distance-independent weights; inputs are only detection events and stabilizer positions. Optional Stim pre-training.
+model_family: Neural-network-based
+license_note: The convolutional recurrent architecture is a general neural network architecture and is not itself subject to a software license. The implementation and model checkpoints may be licensed separately.
+model_checkpoint_license: Model checkpoints are licensed under the Apache License, Version 2.0, subject to the Commons Clause License Condition v1.0 (see the LICENSE file in this repository).
+citation: 'Related: Shi et al., Convolutional LSTM network, NeurIPS 2015 (convolutional recurrent cells); Bausch et al., Learning high-accuracy error decoding for quantum processors, Nature 635, 834-840 (2024) (AlphaQubit: per-stabilizer state updated every round with convolutions and attention).'
+parameter_configuration_file: experiments/configs/model/full-decoder/recurrent_conv_stim.yaml

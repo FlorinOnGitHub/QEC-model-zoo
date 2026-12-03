@@ -41,6 +41,7 @@ Training
 from __future__ import annotations
 
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Tuple
@@ -352,7 +353,14 @@ class _LengthBuckets(Sampler[List[int]]):
 
 # --------------------------------------------------------------------------- classifier
 class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
-    """Full decoder: spacetime transformer on the aligned raw rows of a shot."""
+    """Full decoder: spacetime transformer on the aligned raw rows of a shot.
+
+    Subclasses with another network on the same data pipeline override ``display_name``,
+    ``architecture_keys`` and ``_build_model``.
+    """
+
+    display_name = "Spacetime transformer"
+    architecture_keys = ARCHITECTURE_KEYS
 
     def __init__(self, params: Dict[str, Any], args: Any):
         params = dict(params)
@@ -394,6 +402,7 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         p = self.params
         verbose = self._verbose_level()
         p["layout"] = self.layout_from_dataloader(dataloader)
+        self.dataset_tag_ = str(getattr(dataloader, "dataset_name", "dataset")).lower().replace(" ", "_")
 
         X_train, y_train = dataloader.get_train(raw=True)
         X_train, self.n_features = self._validate_X(X_train)
@@ -408,29 +417,35 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         self.model = self._build_model(self.n_features).to(self.device)
         if verbose >= 1:
             n_params = sum(t.numel() for t in self.model.parameters())
-            print(f"Spacetime transformer: {n_params:,} parameters")
+            print(f"{self.display_name}: {n_params:,} parameters")
         val_loader = self._make_torch_loader(X_val, y_val, shuffle=False)
         self.history = {}
 
+        resume = self._load_resume()
         pretrained = False
-        if p.get("init_checkpoint"):
+        if resume is not None and resume["phase"] != "pretrain":
+            # Pre-training (if any) had finished: continue the fine-tuning phase.
+            pretrained = resume["phase"] == "finetune"
+        elif p.get("init_checkpoint"):
             checkpoint = torch.load(p["init_checkpoint"], map_location=self.device)
             self.model.load_state_dict(checkpoint["model_state_dict"])
             pretrained = True
             if verbose >= 1:
                 print(f"Initial weights from {p['init_checkpoint']}")
         elif int(p["pretrain_epochs"]) > 0:
-            self._pretrain(dataloader, val_loader)
+            self._pretrain(dataloader, val_loader, resume=resume)
             pretrained = True
 
         train_loader = self._make_torch_loader(X_train, y_train, shuffle=True)
         self.best_epoch_, self.best_val_loss_ = self._run_phase(
             "finetune" if pretrained else "train", lambda epoch: train_loader, val_loader,
             lr=float(p["learning_rate"]), epochs=int(p["epochs"]), patience=int(p["patience"]),
-            aux_weight=float(p["aux_weight"]))
+            aux_weight=float(p["aux_weight"]),
+            resume=resume if resume is not None and resume["phase"] != "pretrain" else None)
         self.is_trained = True
+        self._clear_resume()
 
-    def _pretrain(self, dataloader, val_loader) -> None:
+    def _pretrain(self, dataloader, val_loader, resume: Dict[str, Any] | None = None) -> None:
         """Pre-train on fresh Stim shots every epoch; early stopping on the real validation loss."""
         from data.stim_simulation import circuit_mix, simulate_mix
 
@@ -442,20 +457,20 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
 
         def loader_for(epoch: int) -> DataLoader:
             start = time.perf_counter()
-            sim = simulate_mix(mix, n_shots, slots, self.n_features, seed=seed * 1000 + epoch + 1)
+            sim = simulate_mix(mix, n_shots, slots, self.n_features, seed=seed * 1000 + epoch + 1,
+                               noise_scale=float(p.get("pretrain_noise_scale", 1.0)))
             dataset = _PackedShots.from_packed(sim["data"], sim["lengths"], sim["labels"])
             if epoch == 0 and self._verbose_level() >= 1:
-                print(f"Simulated {n_shots:,} Stim shots from {len(mix)} circuits in "
+                print(f"Simulated {n_shots:,} Stim shots from {len(mix)} circuits "
+                      f"(noise x{float(p.get('pretrain_noise_scale', 1.0))}) in "
                       f"{time.perf_counter() - start:.0f}s (fresh shots every epoch)")
             return self._make_torch_loader(None, None, shuffle=True, dataset=dataset)
 
         self._run_phase("pretrain", loader_for, val_loader, lr=float(p["pretrain_learning_rate"]),
                         epochs=int(p["pretrain_epochs"]), patience=int(p["pretrain_patience"]),
-                        aux_weight=float(p["pretrain_aux_weight"]))
-        if p.get("pretrain_save_path"):
-            # "{dataset}" in the path becomes the dataset name, e.g. google_surface_d3.
-            dataset = str(getattr(dataloader, "dataset_name", "dataset")).lower().replace(" ", "_")
-            path = Path(str(p["pretrain_save_path"]).format(dataset=dataset))
+                        aux_weight=float(p["pretrain_aux_weight"]), resume=resume)
+        path = self._pretrain_path()
+        if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             torch.save({"model_state_dict": self.model.state_dict(), "params": dict(p),
                         "n_features": self.n_features, "model_name": self.model_name,
@@ -463,7 +478,7 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
             print(f"Saved pre-trained weights to {path}")
 
     def _run_phase(self, name: str, loader_for, val_loader, lr: float, epochs: int, patience: int,
-                   aux_weight: float) -> Tuple[int, float]:
+                   aux_weight: float, resume: Dict[str, Any] | None = None) -> Tuple[int, float]:
         """Train for up to ``epochs`` epochs; return (best epoch, best val loss), best weights loaded."""
         p = self.params
         verbose = self._verbose_level()
@@ -476,14 +491,25 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         warmup = int(p["warmup_steps"])
         min_delta = float(p["min_delta"])
         self.phase_step_ = 0
+        best_loss, best_epoch, best_state, stale = float("inf"), 0, None, 0
+        start_epoch = 0
+        if resume is not None:
+            self.model.load_state_dict(resume["model_state"])
+            optimizer.load_state_dict(resume["optimizer"])
+            scheduler.load_state_dict(resume["scheduler"])
+            best_loss, best_epoch, best_state = resume["best_loss"], resume["best_epoch"], resume["best_state"]
+            stale, self.phase_step_, self.history = resume["stale"], resume["phase_step"], resume["history"]
+            start_epoch = epochs if stale >= patience else resume["epoch"]
         history = self.history.setdefault(
             name, {"train_loss": [], "val_loss": [], "val_accuracy": [], "learning_rate": []})
-        best_loss, best_epoch, best_state, stale = float("inf"), 0, None, 0
         if verbose >= 1:
             print(f"--- {name} phase: up to {epochs} epochs, lr {lr:.1e}, aux_weight {aux_weight}, "
                   f"patience {patience} ---", flush=True)
+            if resume is not None:
+                print(f"[{name}] Resuming after epoch {resume['epoch']} (best val_loss {best_loss:.6f} at "
+                      f"epoch {best_epoch}, {stale} epochs without improvement)", flush=True)
 
-        for epoch in range(epochs):
+        for epoch in range(start_epoch, epochs):
             start = time.perf_counter()
             train_loss = self._train_epoch(loader_for(epoch), optimizer, criterion,
                                            p.get("gradient_clip"), base_lr=lr,
@@ -509,6 +535,9 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
                       f"- val_loss: {val_loss:.6f} - val_acc: {self.last_eval_accuracy_:.4f} "
                       f"- lr: {lr_now:.1e}{' - BEST' if improved else ''} "
                       f"- {time.perf_counter() - start:.0f}s", flush=True)
+            if improved:
+                self._save_best(name, best_epoch, best_loss)
+            self._save_resume(name, epoch + 1, optimizer, scheduler, best_state, best_loss, best_epoch, stale)
             if stale >= patience:
                 if verbose >= 1:
                     print(f"[{name}] Early stopping at epoch {epoch + 1}; best val_loss "
@@ -517,6 +546,63 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
 
         self.model.load_state_dict(best_state)
         return best_epoch, best_loss
+
+    # ------------------------------------------------------------------ checkpoints and resuming
+    # Set by the training experiment (checkpoint_save_path of the decoder config). The best weights are
+    # written there whenever the validation loss improves, and a resume file next to it after every
+    # epoch, so a stopped run continues where it stopped when the same train command is run again.
+    def _pretrain_path(self) -> Path | None:
+        path = self.params.get("pretrain_save_path")
+        if not path:
+            return None
+        # "{dataset}" in the path becomes the dataset name, e.g. google_surface_d5.
+        return Path(str(path).format(dataset=getattr(self, "dataset_tag_", "dataset")))
+
+    def _resume_path(self) -> Path | None:
+        path = self.params.get("checkpoint_save_path")
+        return None if not path else Path(path).with_name(Path(path).stem + "_resume.pt")
+
+    @staticmethod
+    def _atomic_save(payload: Dict[str, Any], path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, path)  # a run stopped mid-write never leaves a broken file
+
+    def _save_best(self, phase: str, best_epoch: int, best_loss: float) -> None:
+        path = self._pretrain_path() if phase == "pretrain" else self.params.get("checkpoint_save_path")
+        if not path:
+            return
+        self._atomic_save({"model_state_dict": self.model.state_dict(), "params": dict(self.params),
+                           "n_features": self.n_features, "model_name": self.model_name,
+                           "history": self.history, "best_epoch": best_epoch, "best_val_loss": best_loss,
+                           "phase": phase}, Path(path))
+
+    def _save_resume(self, phase, epoch, optimizer, scheduler, best_state, best_loss, best_epoch, stale) -> None:
+        path = self._resume_path()
+        if path is None:
+            return
+        self._atomic_save({"phase": phase, "epoch": epoch, "model_state": self.model.state_dict(),
+                           "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                           "best_state": best_state, "best_loss": best_loss, "best_epoch": best_epoch,
+                           "stale": stale, "phase_step": self.phase_step_, "history": self.history,
+                           "architecture": {k: self.params.get(k) for k in self.architecture_keys}}, path)
+
+    def _load_resume(self) -> Dict[str, Any] | None:
+        path = self._resume_path()
+        if path is None or not path.exists() or not bool(self.params.get("resume", True)):
+            return None
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        current = {k: self.params.get(k) for k in self.architecture_keys}
+        if state["architecture"] != current:
+            raise ValueError(f"{path} belongs to a different architecture; delete it to start over.")
+        print(f"Found {path}: resuming the {state['phase']} phase after epoch {state['epoch']}.", flush=True)
+        return state
+
+    def _clear_resume(self) -> None:
+        path = self._resume_path()
+        if path is not None and path.exists():
+            path.unlink()
 
     # ------------------------------------------------------------------ model
     def _build_model(self, n_features: int) -> nn.Module:
@@ -656,7 +742,7 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         """Load a checkpoint; architecture and layout come from the checkpoint."""
         checkpoint = torch.load(path, map_location="cpu")
         saved = dict(checkpoint.get("params", {}))
-        resolved = {**saved, **params, **{k: saved[k] for k in ARCHITECTURE_KEYS if k in saved}}
+        resolved = {**saved, **params, **{k: saved[k] for k in cls.architecture_keys if k in saved}}
         instance = cls(params=resolved, args=model_args)
         instance.n_features = int(checkpoint["n_features"])
         instance.model = instance._build_model(instance.n_features).to(instance.device)

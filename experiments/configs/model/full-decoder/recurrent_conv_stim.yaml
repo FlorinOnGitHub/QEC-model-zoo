@@ -1,0 +1,75 @@
+model: recurrent_conv
+# Recurrent conv decoder (Architecture B, conv mixer): ConvGRU state per stabilizer on the plaquette grid,
+# one update per detector row. Pre-trained on fresh Stim shots every epoch (noise x1.1, matches the d5
+# event rate), early stopping on the real validation loss, then fine-tuned on the real shots.
+# dim 32: 134k parameters (LSTM d5 58k, spacetime transformer 231k).
+hyperparameters:
+  dim:
+    default: 32
+    value_type: ignore
+  conv_layers:
+    default: 2
+    value_type: ignore
+  readout_layers:
+    default: 2
+    value_type: ignore
+  window:
+    default: 1
+    value_type: ignore
+  dropout:
+    default: 0.1
+    value_type: ignore
+  batch_size:
+    default: 256
+    value_type: ignore
+  inference_batch_size:
+    default: 1024
+    value_type: ignore
+  weight_decay:
+    default: 0.01
+    value_type: ignore
+  warmup_steps:
+    default: 200
+    value_type: ignore
+  pretrain_epochs:
+    default: 30
+    value_type: ignore
+  pretrain_shots_per_epoch:
+    default: 1000000
+    value_type: ignore
+  pretrain_noise_scale:
+    default: 1.1
+    value_type: ignore
+  pretrain_learning_rate:
+    default: 1e-3
+    value_type: ignore
+  pretrain_patience:
+    default: 4
+    value_type: ignore
+  pretrain_save_path:
+    default: experiments/model_checkpoints/pretrained/recurrent_conv_stim_{dataset}.pt
+    value_type: ignore
+  learning_rate:
+    default: 3e-4
+    value_type: ignore
+  epochs:
+    default: 30
+    value_type: ignore
+  patience:
+    default: 5
+    value_type: ignore
+  lr_factor:
+    default: 0.5
+    value_type: ignore
+  lr_patience:
+    default: 1
+    value_type: ignore
+  min_lr:
+    default: 1e-6
+    value_type: ignore
+  amp:
+    default: true
+    value_type: ignore
+  verbose:
+    default: 1
+    value_type: ignore
