@@ -1,0 +1,69 @@
+model: lstm
+# Warm start of the LSTM + features hybrid on Google surface d5: the LSTM and head are copied from the
+# trained plain d5 LSTM (train_lstm_googled5_aligned), the head's weights for the tabular features start
+# at zero, so epoch 0 equals the plain LSTM. Head width and dropout match the source model (lstm.yaml);
+# lower learning rate, since the LSTM is already trained.
+hyperparameters:
+  init_checkpoint:
+    default: experiments/model_checkpoints/train_full_decoders_sequence_models_googled5_aligned/lstm/checkpoint_best.pt
+    value_type: ignore
+  hidden_size:
+    default: 64
+    value_type: ignore
+  num_layers:
+    default: 2
+    value_type: ignore
+  dropout:
+    default: 0.05
+    value_type: float
+    range: [0.01, 0.2]
+  shot_features:
+    default: tabular
+    value_type: ignore
+  standardize_shot_features:
+    default: true
+    value_type: ignore
+  hidden_out:
+    default: 24
+    value_type: ignore
+  head_dropout:
+    default: 0.1
+    value_type: ignore
+  optimizer:
+    default: adamw
+    value_type: ignore
+  weight_decay:
+    default: 0.01
+    value_type: float
+    range: [1e-4, 1e-1]
+  learning_rate:
+    default: 1e-4
+    value_type: float
+    range: [1e-4, 5e-3]
+  lr_scheduler:
+    default: plateau
+    value_type: ignore
+  lr_factor:
+    default: 0.5
+    value_type: ignore
+  lr_patience:
+    default: 2
+    value_type: ignore
+  min_lr:
+    default: 1e-6
+    value_type: ignore
+  batch_size:
+    default: 64
+    value_type: ignore
+  epochs:
+    default: 60
+    value_type: ignore
+  verbose:
+    default: 2
+    value_type: ignore
+  patience:
+    default: 8
+    value_type: ignore
+  early_stopping:
+    default: true
+    value_type: ignore

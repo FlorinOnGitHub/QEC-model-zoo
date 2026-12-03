@@ -27,11 +27,21 @@ Readout
 Training
     Binary cross-entropy on the label, plus (``aux_weight`` > 0) a masked-event loss: a second
     pass with ``mask_ratio`` of the measured events hidden, predicting the hidden events.
-    AdamW with linear warmup; early stopping and checkpoints from ``BaseRawSequenceClassifier``.
+    AdamW, linear warmup, learning rate halved when the validation loss stalls, early stopping on
+    the validation loss (real validation split in every phase), best weights restored.
+
+    Optional phases before training on the real shots:
+    - ``init_checkpoint``: start from saved weights (same architecture), or
+    - ``pretrain_epochs`` > 0: pre-train on shots simulated with the dataset's own Stim circuits
+      (``data/stim_simulation.py``), ``pretrain_shots_per_epoch`` fresh shots every epoch, same
+      experiment mix as the training split. Saved to ``pretrain_save_path`` if set ("{dataset}"
+      in it becomes the dataset name). The real
+      training then runs as fine-tuning with ``learning_rate``.
 """
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Tuple
 
@@ -273,6 +283,18 @@ class _PackedShots(Dataset):
             raise ValueError("Raw rows must hold 1 (event), 0 (no event) or -1 (not measured).")
         self.y = None if y is None else np.asarray(y, dtype=np.float32)
 
+    @classmethod
+    def from_packed(cls, data: np.ndarray, lengths: np.ndarray, y: np.ndarray | None = None):
+        """Dataset from rows already packed back to back (int8) and the rows per shot."""
+        dataset = cls.__new__(cls)
+        dataset.lengths = np.asarray(lengths, dtype=np.int64)
+        dataset.offsets = np.concatenate([[0], np.cumsum(dataset.lengths)])
+        dataset.data = np.asarray(data, dtype=np.int8)
+        if dataset.offsets[-1] != len(dataset.data):
+            raise ValueError("lengths do not add up to the number of rows.")
+        dataset.y = None if y is None else np.asarray(y, dtype=np.float32)
+        return dataset
+
     def __len__(self) -> int:
         return len(self.lengths)
 
@@ -338,12 +360,17 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
                            "attn_dropout": 0.1, "time_clip": 3, "space_clip": 3, "readout": "cls",
                            "aux_weight": 0.3, "mask_ratio": 0.15, "learning_rate": 3e-4,
                            "weight_decay": 0.05, "warmup_steps": 1000, "batch_size": 64,
-                           "inference_batch_size": 512, "amp": True, "verbose": 1}.items():
+                           "inference_batch_size": 512, "amp": True, "verbose": 1,
+                           "epochs": 50, "patience": 5, "min_delta": 0.0, "gradient_clip": 1.0,
+                           "lr_factor": 0.5, "lr_patience": 1, "min_lr": 1e-6,
+                           "pretrain_epochs": 0, "pretrain_shots_per_epoch": 1_000_000,
+                           "pretrain_learning_rate": 3e-4, "pretrain_patience": 3,
+                           "pretrain_aux_weight": 0.0}.items():
             if params.get(key) is None:
                 params[key] = value
         super().__init__(params=params, args=args)
         self.n_shot_features = 0
-        self.global_step_ = 0
+        self.phase_step_ = 0
 
     # ------------------------------------------------------------------ layout
     @staticmethod
@@ -363,9 +390,133 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         return plaquette_layout(stored["coords"], stored["memory_slots"])
 
     def fit(self, dataloader) -> None:
-        self.params["layout"] = self.layout_from_dataloader(dataloader)
-        self.global_step_ = 0
-        super().fit(dataloader)
+        """Optional Stim pre-training (or initial weights), then training on the real shots."""
+        p = self.params
+        verbose = self._verbose_level()
+        p["layout"] = self.layout_from_dataloader(dataloader)
+
+        X_train, y_train = dataloader.get_train(raw=True)
+        X_train, self.n_features = self._validate_X(X_train)
+        y_train = self._validate_y(y_train, len(X_train))
+        X_val, y_val = dataloader.get_val(raw=True)
+        X_val, _ = self._validate_X(X_val)
+        y_val = self._validate_y(y_val, len(X_val))
+        if verbose >= 1:
+            print(f"Training data ready: {len(X_train):,} shots")
+            print(f"Validation data ready: {len(X_val):,} shots")
+
+        self.model = self._build_model(self.n_features).to(self.device)
+        if verbose >= 1:
+            n_params = sum(t.numel() for t in self.model.parameters())
+            print(f"Spacetime transformer: {n_params:,} parameters")
+        val_loader = self._make_torch_loader(X_val, y_val, shuffle=False)
+        self.history = {}
+
+        pretrained = False
+        if p.get("init_checkpoint"):
+            checkpoint = torch.load(p["init_checkpoint"], map_location=self.device)
+            self.model.load_state_dict(checkpoint["model_state_dict"])
+            pretrained = True
+            if verbose >= 1:
+                print(f"Initial weights from {p['init_checkpoint']}")
+        elif int(p["pretrain_epochs"]) > 0:
+            self._pretrain(dataloader, val_loader)
+            pretrained = True
+
+        train_loader = self._make_torch_loader(X_train, y_train, shuffle=True)
+        self.best_epoch_, self.best_val_loss_ = self._run_phase(
+            "finetune" if pretrained else "train", lambda epoch: train_loader, val_loader,
+            lr=float(p["learning_rate"]), epochs=int(p["epochs"]), patience=int(p["patience"]),
+            aux_weight=float(p["aux_weight"]))
+        self.is_trained = True
+
+    def _pretrain(self, dataloader, val_loader) -> None:
+        """Pre-train on fresh Stim shots every epoch; early stopping on the real validation loss."""
+        from data.stim_simulation import circuit_mix, simulate_mix
+
+        p = self.params
+        mix = circuit_mix(dataloader._train_df)
+        slots = np.asarray(p["layout"]["memory_slots"])
+        n_shots = int(p["pretrain_shots_per_epoch"])
+        seed = int(getattr(self.args, "seed", 0) or 0)
+
+        def loader_for(epoch: int) -> DataLoader:
+            start = time.perf_counter()
+            sim = simulate_mix(mix, n_shots, slots, self.n_features, seed=seed * 1000 + epoch + 1)
+            dataset = _PackedShots.from_packed(sim["data"], sim["lengths"], sim["labels"])
+            if epoch == 0 and self._verbose_level() >= 1:
+                print(f"Simulated {n_shots:,} Stim shots from {len(mix)} circuits in "
+                      f"{time.perf_counter() - start:.0f}s (fresh shots every epoch)")
+            return self._make_torch_loader(None, None, shuffle=True, dataset=dataset)
+
+        self._run_phase("pretrain", loader_for, val_loader, lr=float(p["pretrain_learning_rate"]),
+                        epochs=int(p["pretrain_epochs"]), patience=int(p["pretrain_patience"]),
+                        aux_weight=float(p["pretrain_aux_weight"]))
+        if p.get("pretrain_save_path"):
+            # "{dataset}" in the path becomes the dataset name, e.g. google_surface_d3.
+            dataset = str(getattr(dataloader, "dataset_name", "dataset")).lower().replace(" ", "_")
+            path = Path(str(p["pretrain_save_path"]).format(dataset=dataset))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"model_state_dict": self.model.state_dict(), "params": dict(p),
+                        "n_features": self.n_features, "model_name": self.model_name,
+                        "history": self.history}, path)
+            print(f"Saved pre-trained weights to {path}")
+
+    def _run_phase(self, name: str, loader_for, val_loader, lr: float, epochs: int, patience: int,
+                   aux_weight: float) -> Tuple[int, float]:
+        """Train for up to ``epochs`` epochs; return (best epoch, best val loss), best weights loaded."""
+        p = self.params
+        verbose = self._verbose_level()
+        optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr,
+                                      weight_decay=float(p["weight_decay"]))
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=float(p["lr_factor"]), patience=int(p["lr_patience"]),
+            min_lr=float(p["min_lr"]))
+        criterion = self._build_loss()
+        warmup = int(p["warmup_steps"])
+        min_delta = float(p["min_delta"])
+        self.phase_step_ = 0
+        history = self.history.setdefault(
+            name, {"train_loss": [], "val_loss": [], "val_accuracy": [], "learning_rate": []})
+        best_loss, best_epoch, best_state, stale = float("inf"), 0, None, 0
+        if verbose >= 1:
+            print(f"--- {name} phase: up to {epochs} epochs, lr {lr:.1e}, aux_weight {aux_weight}, "
+                  f"patience {patience} ---", flush=True)
+
+        for epoch in range(epochs):
+            start = time.perf_counter()
+            train_loss = self._train_epoch(loader_for(epoch), optimizer, criterion,
+                                           p.get("gradient_clip"), base_lr=lr,
+                                           aux_weight=aux_weight, warmup=warmup)
+            lr_now = optimizer.param_groups[0]["lr"]
+            val_loss = self._evaluate_loss(val_loader, criterion)
+            if not np.isfinite(val_loss):
+                raise ValueError(f"[{name}] validation loss is not finite at epoch {epoch + 1}.")
+            if self.phase_step_ >= warmup:
+                scheduler.step(val_loss)
+            for key, value in (("train_loss", train_loss), ("val_loss", val_loss),
+                               ("val_accuracy", self.last_eval_accuracy_), ("learning_rate", lr_now)):
+                history[key].append(value)
+
+            improved = val_loss < best_loss - min_delta
+            if improved:
+                best_loss, best_epoch, stale = val_loss, epoch + 1, 0
+                best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+            else:
+                stale += 1
+            if verbose >= 1:
+                print(f"[{name}] Epoch {epoch + 1:03d}/{epochs} - train_loss: {train_loss:.6f} "
+                      f"- val_loss: {val_loss:.6f} - val_acc: {self.last_eval_accuracy_:.4f} "
+                      f"- lr: {lr_now:.1e}{' - BEST' if improved else ''} "
+                      f"- {time.perf_counter() - start:.0f}s", flush=True)
+            if stale >= patience:
+                if verbose >= 1:
+                    print(f"[{name}] Early stopping at epoch {epoch + 1}; best val_loss "
+                          f"{best_loss:.6f} (epoch {best_epoch}).", flush=True)
+                break
+
+        self.model.load_state_dict(best_state)
+        return best_epoch, best_loss
 
     # ------------------------------------------------------------------ model
     def _build_model(self, n_features: int) -> nn.Module:
@@ -392,14 +543,15 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
         return torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=enabled)
 
     # ------------------------------------------------------------------ data
-    def _make_torch_loader(self, X, y, shuffle: bool) -> DataLoader:
-        dataset = _PackedShots(X, y)
+    def _make_torch_loader(self, X, y, shuffle: bool, dataset: "_PackedShots | None" = None) -> DataLoader:
+        if dataset is None:
+            dataset = _PackedShots(X, y)
         memory = self._layout()["memory"]
         first_rows = dataset.data[dataset.offsets[:-1]]
         if (first_rows[:, ~memory] != -1).any():
             raise ValueError("The first rows have values outside the memory-basis columns: train on "
                              "aligned rows (custom_features: aligned_detectors).")
-        size = int(self.params["batch_size" if y is not None else "inference_batch_size"])
+        size = int(self.params["batch_size" if dataset.y is not None else "inference_batch_size"])
         sampler = _LengthBuckets(dataset.lengths, size, shuffle,
                                  seed=int(getattr(self.args, "seed", 0) or 0))
         return DataLoader(dataset, batch_sampler=sampler, collate_fn=dataset.collate,
@@ -407,13 +559,15 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
                           pin_memory=self.device.type == "cuda")
 
     # ------------------------------------------------------------------ training
-    def _train_epoch(self, loader, optimizer, criterion, gradient_clip) -> float:
+    def _train_epoch(self, loader, optimizer, criterion, gradient_clip, base_lr: float | None = None,
+                     aux_weight: float | None = None, warmup: int | None = None) -> float:
+        """One epoch; the learning rate rises linearly over the first ``warmup`` steps of a phase."""
         self.model.train()
         amp = bool(self.params["amp"]) and self.device.type == "cuda"
         scaler = torch.amp.GradScaler("cuda", enabled=amp)
-        base_lr = float(self.params["learning_rate"])
-        warmup = int(self.params["warmup_steps"])
-        aux_weight = float(self.params["aux_weight"])
+        base_lr = float(self.params["learning_rate"] if base_lr is None else base_lr)
+        warmup = int(self.params["warmup_steps"] if warmup is None else warmup)
+        aux_weight = float(self.params["aux_weight"] if aux_weight is None else aux_weight)
         mask_ratio = float(self.params["mask_ratio"])
         total = torch.zeros((), device=self.device)
         n_samples = 0
@@ -422,9 +576,9 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
             x = x.to(self.device, non_blocking=True)
             lengths = lengths.to(self.device, non_blocking=True)
             y = y.to(self.device, non_blocking=True)
-            if warmup > 0:
+            if self.phase_step_ < warmup:
                 for group in optimizer.param_groups:
-                    group["lr"] = base_lr * min(1.0, (self.global_step_ + 1) / warmup)
+                    group["lr"] = base_lr * (self.phase_step_ + 1) / warmup
             optimizer.zero_grad(set_to_none=True)
 
             with self._autocast():
@@ -445,7 +599,7 @@ class SpacetimeTransformerClassifier(BaseRawSequenceClassifier):
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), float(gradient_clip))
             scaler.step(optimizer)
             scaler.update()
-            self.global_step_ += 1
+            self.phase_step_ += 1
 
             total += loss.detach().float() * len(y)
             n_samples += len(y)

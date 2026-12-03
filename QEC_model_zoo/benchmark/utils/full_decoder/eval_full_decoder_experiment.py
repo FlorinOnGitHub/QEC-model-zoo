@@ -81,6 +81,8 @@ class EvalFullDecoderExperiment(BaseExperiment):
             all_equal_preds = True
             for i in range(self.repetitions):
                 X_test, y_test, shot_features_test = self.dataloader.get_test(raw=uses_raw_data, include_shot_features=True)
+                if getattr(model, "shot_features_source", None) == "tabular":
+                    shot_features_test = self.dataloader.get_test()[0]  # the tabular features, as in training
                 batch_size_inference = getattr(model, 'batch_size_inference', None) # Some models use batching
                 if getattr(model, "n_shot_features", 0) > 0:
                     y_pred, exec_time_seconds = model.predict_with_timing(X_test, shot_features=shot_features_test)
